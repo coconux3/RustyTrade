@@ -1,0 +1,181 @@
+# RustyTrade
+
+A simple, spreadsheet-style market quote viewer for desktop, built with the
+[Rune](https://github.com/anomalyco/rune) GPU-rendered UI framework and live quotes
+from [Yahoo Finance](https://finance.yahoo.com/).
+
+![RustyTrade watchlist](docs/screenshot.png)
+
+## Features
+
+- **Spreadsheet-style watchlist**: sortable columns, resizable columns, zebra rows,
+  keyboard navigation — powered by `rune_kit::Table` (virtualised, accessible).
+- **One chart window per symbol**: click a row (or press Return/Space on it) and a
+  dedicated chart window opens for that symbol — click another quote and you get another
+  window; clicking an already-plotted symbol brings its window forward. Each chart has a
+  smoothed close-price line with a gradient area fill (drawn on with an animation when
+  data arrives), low/high and range-change footer, drawn on a Rune `canvas`. The
+  crosshair snaps to the nearest candle with a halo dot, and the hovered price replaces
+  the nearest axis label. Press and drag with the left button to select a period — a
+  band shows the span, releasing zooms to it, and `Esc` restores the previous range.
+  The line is smoothed by default (`chart_line: straight` in
+  the config file restores straight segments). Ranges: `1D`, `5D`, `1M`, `6M`, `YTD`,
+  `1Y`, `5Y`, or a custom
+  period (`YYYY-MM-DD` from/to, granularity chosen from the span).
+- **Standalone chart runs** (debugging/snapshots): `cargo run -- --chart MSFT --snap
+  chart.png` opens just that chart window.
+- **Crosshair inspection** (Yahoo/Google-Finance style): move the pointer over the plot
+  and a crosshair snaps to the nearest candle — hairlines, a highlighted dot, and a
+  price/date readout in the header follow the cursor.
+  ![Chart](docs/chart.png)
+- **Live quotes from Yahoo Finance**: price, change, change %, day low/high, currency
+  and name, via the public `v8/finance/chart` endpoint (no API key required). All
+  market data (quotes, charts, news) flows through a single `MarketProvider` trait
+  (`src/provider.rs`); Yahoo Finance is the current implementation (`src/yahoo.rs`)
+  and further sources can be added behind the same seam.
+- **Auto-refresh every 30 seconds**, with a manual *Refresh* button and a status line
+  showing the last update time.
+- **Add and remove symbols**: type a ticker (e.g. `AAPL`, `^FCHI`, `BTC-EUR`) and press
+  *Add* or Enter — the symbol is checked against Yahoo first, so a bogus code (e.g.
+  `SGO`) is never added: you get a "did you mean" list instead (search by label works
+  too — type "microsoft" and pick `MSFT`). Right-click a row and choose *Remove*.
+- **Menu bar**: a File menu with *New chart…* (plot any symbol without adding it to the
+  watchlist), *New quote sheet*, *Open descriptor…*, and *Quit*; a View menu with
+  *Refresh now* (Rune's native menu bar is macOS-only, so the bar is drawn in-app).
+  `Ctrl+Q` quits and `Ctrl+R` refreshes (`Cmd+Q`/`Cmd+R` on macOS), from any watchlist
+  or chart window.
+- **Configurable chart axis**: the price axis sits on the left by default; set
+  `chart_y_axis: right` in the config file (see below) to move it to the right.
+- **Persistent chart ranges**: each chart window remembers its selected range (and
+  applied custom period) in the state file, so reopening the app restores the charts
+  on the range they were last shown with.
+- **News windows with an in-app reader**: right-click a watchlist row and choose
+  *News for {symbol}*, or press the *News* button in a chart window — a dedicated
+  window lists the symbol's recent Yahoo Finance stories (title, publisher, UTC
+  date/time). Clicking a headline opens the article **in the window** (readable text
+  extracted from the page, scrollable) with *← Headlines* to go back and a *Browser*
+  button when you want the original page. The list refreshes on open, on demand, and
+  every five minutes. Open news windows are saved to the session state (with their
+  position where the platform reports one) and reopen at launch.
+- **Quote-sheet windows backed by descriptor files**: a descriptor is a named YAML file
+  with a list of symbols (`name:`, `symbols:`). Open one from *File → Open descriptor…*
+  (XDG portal file chooser) or start an untitled one with *File → New quote sheet*;
+  each sheet is its own window with the same sortable table and 30 s refresh as the
+  watchlist, plus *File → Save descriptor* (`Ctrl+S`), *Save as…* (`Ctrl+Shift+S`)
+  and *Close window* (`Ctrl+W`). Clicking a row opens the symbol's chart; right-click
+  removes the symbol (marking the sheet unsaved). Open sheets are saved to the session
+  state and reopen at launch.
+- **Persistent session state**: the watchlist, the watchlist window's position and the
+  open chart windows (with their positions) are saved automatically to a YAML state
+  file and restored at launch. The file lives at
+  `$XDG_CONFIG_HOME/rustytrade/state.yaml` (or `$HOME/.config/rustytrade/state.yaml`,
+  overridable with `RUSTYTRADE_STATE`). On Wayland, compositors own window positions,
+  so which windows were open is restored but positions are not.
+- **Clear error reporting**: network or parse failures are shown inline on the row,
+  never silently swallowed.
+- Light and dark themes following the system preference (`Kit::neutral`).
+
+Default watchlist: `AAPL`, `MSFT`, `NVDA`, `GOOGL`, `AMZN`, `TSLA`, `^FCHI`, `BTC-EUR`.
+
+## Configuration
+
+`$XDG_CONFIG_HOME/rustytrade/config.yaml` (or `$HOME/.config/rustytrade/config.yaml`,
+overridable with `RUSTYTRADE_CONFIG`) is created with commented-out defaults on the
+first interactive launch and then hand-edited — the app never rewrites it, unlike the
+session state file (`state.yaml`), which the app manages. Missing keys and
+missing files mean defaults; an invalid file falls back to defaults with a note on
+stderr.
+
+To restore window positions on a Wayland desktop, change the backend line to
+`backend: x11` (see the file's comments).
+
+```yaml
+# Which side of the plot a chart's price axis sits on: left (default) or right.
+chart_y_axis: left
+
+# Windowing backend: auto (default) or x11.
+# Wayland cannot observe or set window positions (a protocol limitation), so
+# `x11` runs the app under XWayland, where window positions are restored
+# between sessions. Requires XWayland (DISPLAY).
+backend: auto
+
+# How a chart's close-price line is drawn: smooth (default) or straight.
+chart_line: smooth
+```
+
+## Requirements
+
+- Rust (stable, edition 2024).
+- Linux: `libxkbcommon-devel` and `libwayland-devel` (Fedora: `sudo dnf install
+  libxkbcommon-devel wayland-devel`; Debian/Ubuntu: `apt-get install libxkbcommon-dev
+  libwayland-dev`). A Vulkan driver (e.g. `mesa-vulkan-drivers`) for GPU rendering;
+  headless `--snap` runs need neither a display nor XKB.
+
+## Build and run
+
+```sh
+cargo run
+```
+
+The first build compiles the Rune framework from the pinned git revision and takes a
+few minutes.
+
+## Headless verification
+
+Debug builds include Rune's headless CLI. Render a PNG and dump the element tree
+without opening a window:
+
+```sh
+cargo run -- --snap target/rustytrade.png --tree
+```
+
+## Tests
+
+```sh
+cargo test           # unit + headless runtime tests
+cargo test -- --ignored   # includes live Yahoo Finance network tests
+cargo clippy --all-targets -- -D warnings
+cargo fmt --check
+```
+
+## Troubleshooting
+
+- **Window positions are not restored (Wayland)**: the Wayland protocol exposes no
+  global window coordinates to applications, so positions cannot be observed — window
+  *sizes* and maximized state are still saved and restored. To get full position
+  persistence, set `backend: x11` in the config file (the app re-executes itself under
+  XWayland), or run it once with `env -u WAYLAND_DISPLAY cargo run`.
+- **`first frame took … ms (setup …)` at startup** (debug builds only): a per-window
+  startup-perf hint. Our `main` does almost nothing before `run` (a warm run shows a
+  ~150 ms setup); a multi-second setup is a cold start after a build (page/font caches).
+  The chart window is created hidden and shown on the first row click, so its first
+  frame reports the time since launch. `RUNE_PERF_WARN=0` silences these messages.
+- **`Tx::live_only … view built something else`**: means a view text changes on its own
+  (clock-derived). Fixed by keeping the status line's last-update time as state set at
+  refresh completion; if you add time-dependent view text, derive it from state, not
+  from `Instant::elapsed()` at view time.
+
+## Project layout
+
+| Path | Purpose |
+| --- | --- |
+| `src/main.rs` | App state, view, refresh scheduling (`poll`), tests |
+| `src/quotes.rs` | Yahoo Finance fetch (quotes + candle series) and parsing, unit tests |
+| `src/sheet.rs` | The `rune_kit::Table` spreadsheet view |
+| `src/chart.rs` | The chart screen (canvas line chart, range picker, custom period) |
+| `src/time.rs` | UTC date helpers (epoch ↔ `YYYY-MM-DD`, no date crate) |
+| `docs/DECISIONS.md` | Architecture decision records |
+| `AGENTS.md` | Conventions for coding agents working on this repo |
+
+## Rune pin
+
+Rune is pinned to the `dev` branch by commit SHA in `Cargo.toml`, together with the
+`[patch.crates-io]` block required by Rune's own manifest (see
+[Depending on Rune](https://github.com/anomalyco/rune/blob/dev/crates/rune/README.md#depending-on-rune)).
+To bump: pick the new `dev` commit, set it on `rune`, `rune-kit` and every patch line,
+then run `cargo check` and watch for "Patch … was not used" warnings.
+
+## License
+
+MIT. Rune is MIT © Anomaly; quotes are served by Yahoo Finance and are for
+informational use only — not investment advice.

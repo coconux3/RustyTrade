@@ -1,0 +1,1735 @@
+//! The chart window: an independent Rune window with a close-price line chart.
+//!
+//! The window starts hidden (`WindowOptions { visible: false }`); clicking a quote in the
+//! watchlist calls [`ChartState::open_symbol`] through the chart app's handle and shows the
+//! window. The chart is one `canvas(Shape)` (line + area fill) with a Yahoo-style crosshair:
+//! pointer moves snap to the nearest candle, hairlines and a dot mark the point, and the
+//! header readout shows the price and date under the cursor.
+
+use std::time::{Duration, Instant};
+
+use rune::tok::type_;
+use rune::{
+    App, AppHandle, AppSpec, Color, Cx, Drag, El, Key, KeyEvent, LineCap, Path, Phase,
+    PointerButton, Shape, TextEdit, Transition, Tx, WindowGeometry, WindowPlacement, canvas, col,
+    el, memo, row, text, text_input,
+};
+use rune_kit::{Button, Kit, RollingText, SegmentedControl};
+
+use crate::config::{ChartLine, YAxisSide};
+use crate::persist;
+use crate::provider::{self, Range};
+use crate::time;
+
+/// A drag selection in progress: candle indices under the press anchor and the
+/// pointer's current position.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DragSelect {
+    pub anchor: usize,
+    pub current: usize,
+}
+
+/// Placement updates coalesce for this long before hitting the state file.
+const PLACEMENT_DEBOUNCE: Duration = Duration::from_millis(500);
+
+/// Logical view box the chart Shape is drawn in and stretched from.
+const PLOT_W: f32 = 1000.0;
+const PLOT_H: f32 = 400.0;
+const PLOT_PAD: f32 = 12.0;
+
+/// Horizontal gridlines (and Y labels), spread uniformly over the plot height.
+const GRID_LINES: usize = 5;
+/// Horizontal slices of the gradient area fill under the curve.
+const AREA_BANDS: usize = 14;
+
+/// Labels of the range picker, in `RANGES` order plus the custom entry.
+pub const RANGE_LABELS: [&str; 8] = ["1D", "5D", "1M", "6M", "YTD", "1Y", "5Y", "Custom"];
+
+/// Preset ranges in picker order; index 7 is the custom entry.
+pub const RANGES: [Range; 7] = [
+    Range::Day1,
+    Range::Day5,
+    Range::Month1,
+    Range::Month6,
+    Range::Ytd,
+    Range::Year1,
+    Range::Year5,
+];
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ChartStatus {
+    Loading,
+    Ready,
+    Error(String),
+}
+
+/// State of the chart window (one independent app/window).
+pub struct ChartState {
+    /// Symbol currently plotted; empty shows the empty-state message.
+    pub symbol: String,
+    /// Index into `RANGE_LABELS`; 7 selects the custom range.
+    pub range_index: usize,
+    /// The custom window applied through *Apply* (used when `range_index == 7`).
+    pub custom: Option<Range>,
+    pub custom_from: TextEdit,
+    pub custom_to: TextEdit,
+    pub custom_error: Option<String>,
+    pub candles: Vec<provider::Candle>,
+    pub status: ChartStatus,
+    /// Bumped on every fetch so late answers from a previous symbol/range are dropped.
+    pub generation: u64,
+    /// Candle index under the crosshair (`None` when the pointer is outside the plot).
+    pub hover: Option<usize>,
+    /// Which side of the plot the price axis sits on (from the config file).
+    pub y_axis: YAxisSide,
+    /// How the close-price line is drawn (from the config file).
+    pub chart_line: ChartLine,
+    /// Drag selection in progress (`None` when the pointer is up).
+    pub drag: Option<DragSelect>,
+    /// The picker state saved when a drag selection applied; ESC restores it.
+    pub saved_view: Option<(usize, Option<Range>)>,
+    /// Whether this window saves to the state file (false for `--chart` debug runs
+    /// and tests); gates the range saves too.
+    persist_state: bool,
+    /// This app's own handle, used to land fetch results; `None` in tests.
+    handle: Option<AppHandle<ChartState>>,
+    /// Latest window placement, for the state file (`None` until reported; Wayland
+    /// compositors never report one).
+    pub window: Option<persist::WindowBox>,
+    /// When the placement last changed (drives the save debounce).
+    pub window_at: Option<Instant>,
+    /// Set by `on_quit` so `on_close` keeps the state file's entry when the whole app
+    /// quits (the window should reopen on the next launch).
+    pub quitting: bool,
+    /// Last state-file error, kept for the status readout.
+    pub save_error: Option<String>,
+}
+
+impl ChartState {
+    pub fn new(handle: Option<AppHandle<ChartState>>) -> ChartState {
+        ChartState {
+            symbol: String::new(),
+            range_index: 0,
+            custom: None,
+            custom_from: TextEdit::new(""),
+            custom_to: TextEdit::new(""),
+            custom_error: None,
+            candles: Vec::new(),
+            status: ChartStatus::Loading,
+            generation: 0,
+            hover: None,
+            y_axis: YAxisSide::default(),
+            chart_line: ChartLine::default(),
+            drag: None,
+            saved_view: None,
+            persist_state: false,
+            handle,
+            window: None,
+            window_at: None,
+            quitting: false,
+            save_error: None,
+        }
+    }
+
+    /// The range currently selected and active for fetching.
+    pub fn active_range(&self) -> Option<Range> {
+        match self.range_index {
+            i if i < RANGES.len() => Some(RANGES[i].clone()),
+            _ => self.custom.clone(),
+        }
+    }
+
+    /// Fetches the active range's series on a background thread.
+    pub fn refresh(&mut self) {
+        self.generation += 1;
+        let Some(range) = self.active_range() else {
+            return;
+        };
+        self.status = ChartStatus::Loading;
+
+        let Some(handle) = self.handle.clone() else {
+            return;
+        };
+        let generation = self.generation;
+        let symbol = self.symbol.clone();
+        std::thread::spawn(move || {
+            let result = provider::provider().fetch_candles(&symbol, &range);
+            handle.update(move |s: &mut ChartState, tx: &mut Tx| {
+                if s.symbol != symbol || s.generation != generation {
+                    return; // the symbol or range changed meanwhile
+                }
+                match result {
+                    Ok(candles) => {
+                        s.candles = candles;
+                        s.hover = None;
+                        s.status = ChartStatus::Ready;
+                    }
+                    Err(error) => s.status = ChartStatus::Error(error),
+                }
+                tx.instant();
+            });
+        });
+    }
+
+    /// Reads the custom date fields, validates them and refetches.
+    pub fn apply_custom_range(&mut self) {
+        let Some(from) = time::parse_date(&self.custom_from.text) else {
+            self.custom_error = Some("From must be YYYY-MM-DD".to_string());
+            return;
+        };
+        let Some(to) = time::parse_date(&self.custom_to.text) else {
+            self.custom_error = Some("To must be YYYY-MM-DD".to_string());
+            return;
+        };
+        if from > to {
+            self.custom_error = Some("From must not be after To".to_string());
+            return;
+        }
+        self.custom_error = None;
+        self.custom = Some(Range::Custom {
+            from_days: from,
+            to_days: to,
+        });
+        self.refresh();
+        save_view(self);
+    }
+}
+
+/// Persists the picker state after a range change (chart windows save their own
+/// view; the geometry stays untouched). Headless and `--chart` runs never write.
+fn save_view(s: &mut ChartState) {
+    if !s.persist_state {
+        return;
+    }
+    s.save_error = persist::upsert_chart(&s.symbol, None, s.range_index, s.custom.clone()).err();
+}
+
+/// Applies a picker state restored from the state file to a fresh chart state:
+/// the picker index, the applied custom window and its date fields.
+fn restore_view(s: &mut ChartState, restored: Option<(usize, Option<Range>)>) {
+    let Some((index, custom)) = restored else {
+        return;
+    };
+    s.range_index = index;
+    if let Some(Range::Custom { from_days, to_days }) = &custom {
+        s.custom_from = TextEdit::new(time::format_date(*from_days));
+        s.custom_to = TextEdit::new(time::format_date(*to_days));
+    }
+    s.custom = custom;
+}
+
+/// Saves this window's placement to the state file, debounced through `poll`.
+fn chart_placement(s: &mut ChartState, placement: WindowPlacement, tx: &mut Tx) -> bool {
+    s.window = Some(persist::WindowBox::from_placement(&placement));
+    if s.window_at.is_none() {
+        s.window_at = Some(Instant::now());
+        tx.wake_after(PLACEMENT_DEBOUNCE);
+    }
+    false
+}
+
+/// Saves the window's size and scale when they change. Wayland compositors never
+/// expose positions (the protocol has none for clients), so `on_placement` never
+/// fires there; `on_window_geometry` is what keeps sizes and maximized state saved.
+fn chart_geometry(s: &mut ChartState, geometry: WindowGeometry, tx: &mut Tx) -> bool {
+    let size = [geometry.physical_size.0, geometry.physical_size.1];
+    if !apply_geometry(s, size, geometry.scale_factor, geometry.maximized) {
+        return false; // only the output changed; nothing to save
+    }
+    if s.window_at.is_none() {
+        s.window_at = Some(Instant::now());
+        tx.wake_after(PLACEMENT_DEBOUNCE);
+    }
+    false
+}
+
+/// Merges a geometry sample into the saved box; `false` when nothing changed.
+fn apply_geometry(s: &mut ChartState, size: [u32; 2], scale: f64, maximized: bool) -> bool {
+    let updated = match s.window {
+        Some(window) => window.with_geometry(size, scale, maximized),
+        None => persist::WindowBox::default().with_geometry(size, scale, maximized),
+    };
+    if s.window.as_ref() == Some(&updated) {
+        return false;
+    }
+    s.window = Some(updated);
+    true
+}
+
+/// Flushes a settled placement change to the state file.
+fn chart_poll(s: &mut ChartState, _clock: f64, tx: &mut Tx) -> bool {
+    let Some(changed_at) = s.window_at else {
+        return false;
+    };
+    let elapsed = changed_at.elapsed();
+    if elapsed < PLACEMENT_DEBOUNCE {
+        tx.wake_after(PLACEMENT_DEBOUNCE - elapsed);
+        return false;
+    }
+    s.window_at = None;
+    if let Some(window) = s.window {
+        s.save_error =
+            persist::upsert_chart(&s.symbol, Some(window), s.range_index, s.custom.clone()).err();
+    }
+    true
+}
+
+/// The window closed: drop its state-file entry, unless the whole app is quitting —
+/// then the chart should reopen on the next launch.
+fn chart_closed(s: &mut ChartState, _tx: &mut Tx) {
+    if s.quitting || rune::quitting() {
+        return;
+    }
+    s.save_error = persist::remove_chart(&s.symbol).err();
+    persist::note_chart_closed(&s.symbol);
+}
+
+/// App-level shortcut: Ctrl+Q quits (Cmd+Q on macOS); ESC cancels a drag
+/// selection in progress, else restores the picker state saved before the last
+/// drag selection (the mode the picker buttons defined).
+fn chart_key(s: &mut ChartState, event: &KeyEvent, tx: &mut Tx) -> bool {
+    if event.is_command('q') {
+        tx.quit();
+        return true;
+    }
+    if event.key == Key::Escape {
+        if s.drag.take().is_some() {
+            s.hover = None;
+            return true;
+        }
+        return restore_saved_view(s);
+    }
+    false
+}
+
+/// The `Range::Window` a drag selection maps to, or `None` when it selects a
+/// single candle (a plain click) or an empty series.
+fn drag_range(s: &ChartState, anchor: usize, current: usize) -> Option<Range> {
+    if anchor == current || s.candles.is_empty() {
+        return None;
+    }
+    let (lo, hi) = if anchor < current {
+        (anchor, current)
+    } else {
+        (current, anchor)
+    };
+    let (lo, hi) = (lo.min(s.candles.len() - 1), hi.min(s.candles.len() - 1));
+    let from_ts = s.candles[lo].time;
+    let to_ts = s.candles[hi].time;
+    (from_ts < to_ts).then_some(Range::Window { from_ts, to_ts })
+}
+
+/// Applies a finished drag selection: the previous picker state is saved for ESC
+/// and the selection becomes the active custom window. `false` when the
+/// selection was a plain click (nothing changes).
+fn apply_drag_selection(s: &mut ChartState, anchor: usize, current: usize) -> bool {
+    let Some(range) = drag_range(s, anchor, current) else {
+        return false;
+    };
+    s.saved_view = Some((s.range_index, s.custom.clone()));
+    // The Custom form shows the selection's days.
+    let Range::Window { from_ts, to_ts } = range else {
+        unreachable!("drag_range builds a Window")
+    };
+    s.custom_from = TextEdit::new(time::format_date(from_ts.div_euclid(86_400)));
+    s.custom_to = TextEdit::new(time::format_date(to_ts.div_euclid(86_400)));
+    s.custom = Some(range);
+    s.range_index = RANGE_LABELS.len() - 1;
+    s.hover = None;
+    s.refresh();
+    save_view(s);
+    true
+}
+
+/// Restores the picker state saved before the last drag selection (ESC);
+/// `false` when there is nothing to restore.
+fn restore_saved_view(s: &mut ChartState) -> bool {
+    let Some((index, custom)) = s.saved_view.take() else {
+        return false;
+    };
+    s.range_index = index;
+    s.custom = custom;
+    s.hover = None;
+    s.refresh();
+    save_view(s);
+    true
+}
+
+/// Builds the chart app for one symbol: the window is bound to it for its lifetime.
+/// Fetches start with the app's init, from the app's own handle. With `persist_state`
+/// the window's placement and picker state are saved to and restored from the state
+/// file; the standalone `--chart` debug run passes `false` so it never touches the
+/// user's state. `restored` re-applies the picker state saved with the previous
+/// session (range index and applied custom window).
+pub fn app_for(
+    symbol: &str,
+    persist_state: bool,
+    restored: Option<(usize, Option<Range>)>,
+) -> App<ChartState> {
+    // AppSpec::new takes a `&'static str`: one small leak per chart window (bounded by
+    // the number of symbols a user plots in a session).
+    let title: &'static str = Box::leak(format!("RustyTrade — {symbol}").into_boxed_str());
+    let spec = AppSpec {
+        scenes: &[("refresh", |s: &mut ChartState| s.refresh())],
+        poll: Some(chart_poll),
+        on_key: Some(chart_key),
+        ..AppSpec::new(title, (960.0, 600.0), || unreachable!(), window_view)
+    };
+    let mut app = App::new(spec);
+    if persist_state {
+        app = app
+            .on_placement(chart_placement)
+            .on_window_geometry(chart_geometry)
+            .on_quit(|s: &mut ChartState, _| s.quitting = true)
+            .on_close(chart_closed);
+    }
+    let handle = app.handle();
+    let init_handle = handle.clone();
+    let init_symbol = symbol.to_string();
+    app.init(move || {
+        let mut state = ChartState::new(Some(init_handle));
+        state.symbol = init_symbol.clone();
+        state.persist_state = persist_state;
+        let config = crate::config::load();
+        state.y_axis = config.chart_y_axis;
+        state.chart_line = config.chart_line;
+        restore_view(&mut state, restored);
+        state.refresh();
+        state
+    })
+}
+
+/// Maps a pointer x (element points) onto the nearest candle index.
+fn nearest_index(x: f32, w: f32, n: usize) -> Option<usize> {
+    if n == 0 || w <= 0.0 {
+        return None;
+    }
+    if n == 1 {
+        return Some(0);
+    }
+    let vx = x / w * PLOT_W;
+    let step = (PLOT_W - 2.0 * PLOT_PAD) / (n - 1) as f32;
+    let index = ((vx - PLOT_PAD) / step).round().clamp(0.0, (n - 1) as f32);
+    Some(index as usize)
+}
+
+/// Axis legend geometry: Y gridline prices at their (uniform) view-box
+/// fractions, and the candle indices of the X ticks.
+struct AxisLegend {
+    /// `(top_fraction, price)` for the horizontal gridlines / Y labels. The
+    /// fractions are uniform over the full plot height, so each label sits in
+    /// an equal slice of the Y-axis column.
+    y: Vec<(f32, f64)>,
+    /// Candle indices for the X ticks (uniform across the plot width).
+    x: Vec<usize>,
+}
+
+fn axis_legend(candles: &[provider::Candle]) -> AxisLegend {
+    let closes: Vec<f64> = candles.iter().map(|c| c.close).collect();
+    if closes.len() < 2 {
+        return AxisLegend {
+            y: Vec::new(),
+            x: Vec::new(),
+        };
+    }
+    let (_, max, span) = bounds(&closes);
+    let y = (0..GRID_LINES)
+        .map(|i| {
+            let top = (i as f32 + 0.5) / GRID_LINES as f32;
+            // Inverse of the series mapping: fraction of the padded plot height.
+            let frac = ((top * PLOT_H) - PLOT_PAD) / (PLOT_H - 2.0 * PLOT_PAD);
+            (top, max - frac as f64 * span)
+        })
+        .collect();
+    let x = (0..GRID_LINES)
+        .map(|i| {
+            let view_x = ((i as f32 + 0.5) / GRID_LINES as f32) * PLOT_W;
+            nearest_index(view_x, PLOT_W, candles.len()).unwrap_or(0)
+        })
+        .collect();
+    AxisLegend { y, x }
+}
+
+/// Maps close prices onto the padded plot rectangle (y grows downwards).
+fn series_points(closes: &[f64], w: f32, h: f32, pad: f32) -> Vec<[f32; 2]> {
+    if closes.is_empty() {
+        return Vec::new();
+    }
+    let (_, max, span) = bounds(closes);
+    let usable_w = w - 2.0 * pad;
+    let usable_h = h - 2.0 * pad;
+    let n = closes.len();
+    closes
+        .iter()
+        .enumerate()
+        .map(|(i, &close)| {
+            let x = if n == 1 {
+                w / 2.0
+            } else {
+                pad + i as f32 * usable_w / (n - 1) as f32
+            };
+            let y = pad + ((max - close) / span) as f32 * usable_h;
+            [x, y]
+        })
+        .collect()
+}
+
+/// `(min, max, span)` of a close series; `span` floored so flat series stay renderable.
+fn bounds(closes: &[f64]) -> (f64, f64, f64) {
+    let min = closes.iter().cloned().fold(f64::INFINITY, f64::min);
+    let max = closes.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+    (min, max, (max - min).max(f64::EPSILON))
+}
+
+/// A Catmull-Rom spline through `points`, emitted as cubic Béziers
+/// (`Path::cubic_to`). Control points are clamped to the padded plot so the
+/// smoothing cannot overshoot the scale. `points` must have at least 2 entries.
+fn smooth_path(points: &[[f32; 2]]) -> Path {
+    let n = points.len();
+    let mut path = Path::new().move_to(points[0]);
+    let clamp_y = |y: f32| y.clamp(PLOT_PAD, PLOT_H - PLOT_PAD);
+    for i in 0..n - 1 {
+        let prev = points[i.saturating_sub(1)];
+        let (a, b) = (points[i], points[i + 1]);
+        let next = points[(i + 2).min(n - 1)];
+        let c1 = [
+            a[0] + (b[0] - prev[0]) / 6.0,
+            clamp_y(a[1] + (b[1] - prev[1]) / 6.0),
+        ];
+        let c2 = [
+            b[0] - (next[0] - a[0]) / 6.0,
+            clamp_y(b[1] - (next[1] - a[1]) / 6.0),
+        ];
+        path = path.cubic_to(c1, c2, b);
+    }
+    path
+}
+
+/// Clips a polygon to the horizontal band `y0..=y1` (Sutherland–Hodgman against
+/// the two half-planes).
+fn clip_band(polygon: &[[f32; 2]], y0: f32, y1: f32) -> Vec<[f32; 2]> {
+    fn clip_half(points: &[[f32; 2]], keep: impl Fn(f32) -> bool, edge: f32) -> Vec<[f32; 2]> {
+        if points.len() < 2 {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(points.len() + 1);
+        // Edges (p[i], p[i+1]) plus the closing edge (last, first).
+        for i in 0..points.len() {
+            let a = points[i];
+            let b = points[(i + 1) % points.len()];
+            let (a_in, b_in) = (keep(a[1]), keep(b[1]));
+            if a_in {
+                out.push(a);
+            }
+            if a_in != b_in {
+                let t = (edge - a[1]) / (b[1] - a[1]);
+                out.push([a[0] + t * (b[0] - a[0]), edge]);
+            }
+        }
+        out
+    }
+    let upper = clip_half(polygon, |y| y >= y0, y0);
+    if upper.len() < 3 {
+        return Vec::new();
+    }
+    let banded = clip_half(&upper, |y| y <= y1, y1);
+    if banded.len() < 3 { Vec::new() } else { banded }
+}
+
+/// The area under the curve as a vertical fade. `Shape` fills take flat colours
+/// only, so the polygon is sliced into horizontal bands, each filled with a
+/// lower alpha: strongest just under the curve, transparent at the bottom.
+fn area_fill(mut shape: Shape, points: &[[f32; 2]], line: Color) -> Shape {
+    let mut area: Vec<[f32; 2]> = points.to_vec();
+    area.push([points[points.len() - 1][0], PLOT_H]);
+    area.push([points[0][0], PLOT_H]);
+    let band_h = (PLOT_H - PLOT_PAD) / AREA_BANDS as f32;
+    for j in 0..AREA_BANDS {
+        let y0 = PLOT_PAD + j as f32 * band_h;
+        let band = clip_band(&area, y0, y0 + band_h);
+        if band.is_empty() {
+            continue;
+        }
+        let t = (j as f32 + 0.5) / AREA_BANDS as f32;
+        shape = shape.fill(
+            band,
+            Color {
+                a: 0.35 * (1.0 - t) * line.a,
+                ..line
+            },
+        );
+    }
+    shape
+}
+
+/// The chart Shape: selection band, gridlines, gradient area fill, smoothed
+/// line, and the crosshair (hairlines, halo and dot) for `hover`.
+fn chart_shape(
+    closes: &[f64],
+    line: Color,
+    hairline: Color,
+    hover: Option<usize>,
+    smoothing: ChartLine,
+    drag: Option<(usize, usize)>,
+) -> Shape {
+    let points = series_points(closes, PLOT_W, PLOT_H, PLOT_PAD);
+    let mut shape = Shape::new();
+    // The drag selection's band and edge hairlines, under everything else.
+    if let Some((lo, hi)) = drag
+        && let (Some(&[x0, _]), Some(&[x1, _])) = (points.get(lo), points.get(hi))
+    {
+        let (left, right) = if x0 <= x1 { (x0, x1) } else { (x1, x0) };
+        let band = Color { a: 0.12, ..line };
+        shape = shape
+            .rect(
+                [left, PLOT_PAD, right - left, PLOT_H - 2.0 * PLOT_PAD],
+                band,
+            )
+            .line(
+                [left, PLOT_PAD],
+                [left, PLOT_H - PLOT_PAD],
+                1.0,
+                LineCap::Butt,
+                hairline,
+            )
+            .line(
+                [right, PLOT_PAD],
+                [right, PLOT_H - PLOT_PAD],
+                1.0,
+                LineCap::Butt,
+                hairline,
+            );
+    }
+    if points.len() > 1 {
+        // Horizontal gridlines at the labelled price levels, uniform over the
+        // full plot height so the Y labels sit in equal slices beside them.
+        let grid = Color {
+            a: 0.22,
+            ..hairline
+        };
+        for i in 0..GRID_LINES {
+            let y = (i as f32 + 0.5) / GRID_LINES as f32 * PLOT_H;
+            shape = shape.line(
+                [PLOT_PAD, y],
+                [PLOT_W - PLOT_PAD, y],
+                1.0,
+                LineCap::Butt,
+                grid,
+            );
+        }
+        shape = area_fill(shape, &points, line);
+        shape = match smoothing {
+            ChartLine::Smooth => {
+                shape.stroke_path(&smooth_path(&points), 2.0, LineCap::Round, line)
+            }
+            ChartLine::Straight => shape.stroke(points.clone(), 2.0, line),
+        };
+    } else if let Some(&[x, y]) = points.first() {
+        // A single point still shows as a small dot.
+        shape = shape.line([x - 3.0, y], [x + 3.0, y], 6.0, LineCap::Round, line);
+    }
+    if let Some(&[x, y]) = hover.and_then(|i| points.get(i)) {
+        let halo = Color { a: 0.25, ..line };
+        shape = shape
+            .line(
+                [x, PLOT_PAD],
+                [x, PLOT_H - PLOT_PAD],
+                1.0,
+                LineCap::Butt,
+                hairline,
+            )
+            .line(
+                [PLOT_PAD, y],
+                [PLOT_W - PLOT_PAD, y],
+                1.0,
+                LineCap::Butt,
+                hairline,
+            )
+            .line([x - 5.0, y], [x + 5.0, y], 11.0, LineCap::Round, halo)
+            .line([x - 2.5, y], [x + 2.5, y], 5.0, LineCap::Round, line);
+    }
+    shape.view_box(PLOT_W, PLOT_H)
+}
+
+fn chart_line_color(closes: &[f64], k: &Kit) -> Color {
+    match (closes.first(), closes.last()) {
+        (Some(&first), Some(&last)) if last < first => k.c.danger.fg,
+        _ => k.c.success.fg,
+    }
+}
+
+/// Formats a candle timestamp for the footer axis labels.
+fn axis_label(candles: &[provider::Candle], index: usize, intraday: bool) -> String {
+    match candles.get(index) {
+        Some(candle) => time::format_timestamp(candle.time, intraday),
+        None => "—".to_string(),
+    }
+}
+
+/// The chart window's whole view.
+pub fn window_view(s: &ChartState, cx: &mut Cx<ChartState>) -> El {
+    let k = Kit::neutral(cx.system_dark());
+    if s.symbol.is_empty() {
+        return col().w_full().h_full().center().fill(k.c.page).child(
+            text("Click a quote in the RustyTrade watchlist to plot it")
+                .font(type_::BODY)
+                .color(k.c.text_muted),
+        );
+    }
+    chart_body(s, &k, cx.system_dark())
+}
+
+fn chart_body(s: &ChartState, k: &Kit, dark: bool) -> El {
+    let ready = s.status == ChartStatus::Ready && !s.candles.is_empty();
+    let intraday = s.active_range().is_some_and(|r| r.is_intraday());
+
+    // Yahoo-style readout: the price and date under the crosshair, else the latest point.
+    let readout_index = s.hover.unwrap_or(s.candles.len().saturating_sub(1));
+    let (price_text, date_text, change_text, readout_price) = if ready {
+        let candles = &s.candles;
+        let index = readout_index.min(candles.len() - 1);
+        let candle = &candles[index];
+        let previous = index.checked_sub(1).and_then(|i| candles.get(i));
+        let change = previous.map(|p| candle.close - p.close);
+        let change_pct = previous
+            .filter(|p| p.close != 0.0)
+            .map(|p| (candle.close - p.close) / p.close * 100.0);
+        (
+            format!("{:.2}", candle.close),
+            time::format_timestamp(candle.time, intraday),
+            match (change, change_pct) {
+                (Some(c), Some(p)) => format!("{c:+.2} ({p:+.2} %)"),
+                _ => "—".to_string(),
+            },
+            candle.close,
+        )
+    } else {
+        ("—".to_string(), "—".to_string(), "—".to_string(), 0.0)
+    };
+    let line_color = chart_line_color(&s.candles.iter().map(|c| c.close).collect::<Vec<_>>(), k);
+    let change_color = if change_text.starts_with('-') {
+        k.c.danger.fg
+    } else {
+        k.c.success.fg
+    };
+
+    let header = row()
+        .w_full()
+        .center_y()
+        .gap(12.0)
+        .child(
+            text(&s.symbol)
+                .key("chart-title")
+                .font(type_::TITLE)
+                .color(k.c.text_base),
+        )
+        .child(
+            // Rolling digits: on refresh the price slides instead of jumping.
+            RollingText::new("chart-price", price_text)
+                .value(readout_price)
+                .font(k.ty.ui_medium)
+                .color(line_color)
+                .build(k),
+        )
+        .child(
+            text(&change_text)
+                .key("chart-change")
+                .font(k.ty.text_small)
+                .color(change_color),
+        )
+        .child(chart_status_text(s, k))
+        .child(
+            text(&date_text)
+                .key("chart-date")
+                .font(k.ty.text_small)
+                .color(k.c.text_muted)
+                .grow(1.0),
+        )
+        .child(
+            Button::new("News")
+                .on_press(|s: &mut ChartState| {
+                    crate::news::open_window(s.symbol.clone(), None);
+                })
+                .build(k),
+        )
+        .child(
+            Button::new("Refresh")
+                .on_press(ChartState::refresh)
+                .build(k),
+        );
+
+    let picker = SegmentedControl::new(&RANGE_LABELS, Some(s.range_index))
+        .label("Range")
+        .fit()
+        .on_pick(|s: &mut ChartState, index, _| {
+            if s.range_index != index {
+                s.range_index = index;
+                s.refresh();
+                save_view(s);
+            }
+        })
+        .build(k);
+
+    let closes: Vec<f64> = s.candles.iter().map(|c| c.close).collect();
+    let mut body = col()
+        .w_full()
+        .h_full()
+        .gap(10.0)
+        .fill(k.c.page)
+        .child(header)
+        .child(row().w_full().child(picker))
+        .child(chart_custom_row(s, k));
+
+    let label_ink = k.c.text_muted;
+    let hairline = Color {
+        a: 0.35,
+        ..k.c.text_muted
+    };
+    let plotted = !s.candles.is_empty();
+    let hover = s.hover.filter(|_| plotted);
+    let legend = if plotted {
+        axis_legend(&s.candles)
+    } else {
+        AxisLegend {
+            y: Vec::new(),
+            x: Vec::new(),
+        }
+    };
+
+    // Crosshair chip: the hovered price replaces the Y label nearest the cursor.
+    let hover_y = hover.and_then(|i| s.candles.get(i)).map(|c| {
+        let (_, max, span) = bounds(&closes);
+        (PLOT_PAD + ((max - c.close) / span) as f32 * (PLOT_H - 2.0 * PLOT_PAD)) / PLOT_H
+    });
+    let hover_block = hover_y.map(|t| {
+        ((t * GRID_LINES as f32 - 0.5)
+            .round()
+            .clamp(0.0, (GRID_LINES - 1) as f32)) as usize
+    });
+    let hover_price = hover
+        .and_then(|i| s.candles.get(i))
+        .map(|c| format!("{:.2}", c.close));
+
+    // Y axis: five labels centred on the gridlines (equal slices of the column,
+    // so they align on the first frame without waiting for a layout pass). The
+    // column sits on the configured side of the plot; the labels hug the window
+    // edge, mirroring whichever side is active.
+    let mut y_axis = col().w(56.0).h_full().pb(18.0);
+    for (block, (_, level)) in legend.y.iter().enumerate() {
+        let content = if hover_block == Some(block) {
+            el().h(18.0)
+                .px(6.0)
+                .center_y()
+                .radius(k.radius.sm)
+                .fill(k.c.bg_base)
+                .child(
+                    text(hover_price.clone().unwrap_or_default())
+                        .font(k.ty.mono)
+                        .color(k.c.text_base),
+                )
+        } else {
+            text(format!("{level:.2}"))
+                .font(k.ty.text_small)
+                .color(label_ink)
+        };
+        let mut block_el = col()
+            .h_frac(1.0 / GRID_LINES as f32)
+            .justify_center()
+            .child(content);
+        block_el = match s.y_axis {
+            YAxisSide::Left => block_el.items_start().pl(2.0),
+            YAxisSide::Right => block_el.items_end().pr(2.0),
+        };
+        y_axis = y_axis.child(block_el);
+    }
+
+    // X axis: five evenly spread timestamp cells under the plot.
+    let mut x_strip = row().key("x-strip").w_full().h(18.0);
+    for index in &legend.x {
+        x_strip = x_strip.child(
+            el().w_frac(1.0 / GRID_LINES as f32)
+                .h_full()
+                .center()
+                .child(
+                    text(axis_label(&s.candles, *index, intraday))
+                        .font(k.ty.text_small)
+                        .color(label_ink),
+                ),
+        );
+    }
+
+    // The plot is memoized per (symbol, range, data, hover): unrelated rebuilds
+    // (status text, header) skip the Shape tessellation. The memo id carries the
+    // range and the latest timestamp, so new data remounts the canvas and its
+    // draw-on transition replays.
+    let plot_key = format!(
+        "chart-canvas-{}-{}",
+        s.active_range()
+            .map(|r| format!("{r:?}"))
+            .unwrap_or_default(),
+        s.candles.last().map(|c| c.time).unwrap_or(0),
+    );
+    let shape_closes = closes.clone();
+    let (shape_line, shape_hairline, shape_hover, shape_smoothing) =
+        (line_color, hairline, hover, s.chart_line);
+    let shape_drag = s.drag.map(|d| {
+        if d.anchor <= d.current {
+            (d.anchor, d.current)
+        } else {
+            (d.current, d.anchor)
+        }
+    });
+    let canvas_el = memo(
+        format!("{plot_key}-{}", s.symbol),
+        (
+            s.symbol.clone(),
+            plot_key,
+            s.candles.len(),
+            s.hover,
+            s.drag,
+            dark,
+            s.chart_line,
+        ),
+        move || {
+            canvas(chart_shape(
+                &shape_closes,
+                shape_line,
+                shape_hairline,
+                shape_hover,
+                shape_smoothing,
+                shape_drag,
+            ))
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .transition(Transition::draw())
+            .on_drag(|s: &mut ChartState, d: &mut Drag, tx: &mut Tx| {
+                if tx.button() != PointerButton::Primary {
+                    return;
+                }
+                match d.phase {
+                    Phase::Down => {
+                        let Some(anchor) = nearest_index(d.x, d.w, s.candles.len()) else {
+                            return;
+                        };
+                        s.drag = Some(DragSelect {
+                            anchor,
+                            current: anchor,
+                        });
+                        s.hover = Some(anchor);
+                    }
+                    Phase::Move => {
+                        let Some(select) = &mut s.drag else { return };
+                        if let Some(current) = nearest_index(d.x, d.w, s.candles.len()) {
+                            select.current = current;
+                            s.hover = Some(current);
+                        }
+                    }
+                    Phase::Up => {
+                        // ESC, a focus loss or a pointer grab: cancel, apply otherwise.
+                        let cancelled = d.cancelled();
+                        if let Some(select) = s.drag.take() {
+                            s.hover = None;
+                            if !cancelled {
+                                apply_drag_selection(s, select.anchor, select.current);
+                            }
+                        }
+                    }
+                }
+            })
+            .on_pointer_move_local(|s: &mut ChartState, e, _| {
+                s.hover = nearest_index(e.x, e.w, s.candles.len());
+            })
+            .on_hover_change(|s: &mut ChartState, inside, _| {
+                if !inside {
+                    s.hover = None;
+                }
+            })
+        },
+    );
+
+    let plot_col = col().grow(1.0).min_h(0.0).child(canvas_el).child(x_strip);
+    let plot = row()
+        .key("plot-row")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .children(match s.y_axis {
+            YAxisSide::Left => vec![y_axis, plot_col],
+            YAxisSide::Right => vec![plot_col, y_axis],
+        });
+
+    body = body.child(
+        col()
+            .key("chart-frame")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .radius(k.radius.md)
+            .fill(k.c.bg_base)
+            .clip_rounded(k.radius.md)
+            .pt(8.0)
+            .pr(8.0)
+            .pb(8.0)
+            .pl(8.0)
+            .child(plot),
+    );
+
+    if ready {
+        let (Some(&first), Some(&last)) = (closes.first(), closes.last()) else {
+            unreachable!("ready implies at least one candle");
+        };
+        let min = closes.iter().cloned().fold(f64::INFINITY, f64::min);
+        let max = closes.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+        body = body.child(
+            row()
+                .w_full()
+                .gap(16.0)
+                .child(
+                    text(format!(
+                        "Range change {:+.2} ({:+.2} %)",
+                        last - first,
+                        if first != 0.0 {
+                            (last - first) / first * 100.0
+                        } else {
+                            0.0
+                        }
+                    ))
+                    .key("chart-range-change")
+                    .font(k.ty.text_small)
+                    .color(if last < first {
+                        k.c.danger.fg
+                    } else {
+                        k.c.success.fg
+                    }),
+                )
+                .child(
+                    text(format!("Low {min:.2} · High {max:.2}"))
+                        .font(k.ty.text_small)
+                        .color(k.c.text_muted),
+                )
+                .child(
+                    text(format!(
+                        "{} → {}",
+                        axis_label(&s.candles, 0, intraday),
+                        axis_label(&s.candles, s.candles.len() - 1, intraday)
+                    ))
+                    .key("chart-axis")
+                    .font(k.ty.text_small)
+                    .color(k.c.text_muted)
+                    .grow(1.0),
+                ),
+        );
+    }
+
+    body
+}
+
+fn chart_status_text(s: &ChartState, k: &Kit) -> El {
+    match &s.status {
+        ChartStatus::Loading => text("Loading…").font(k.ty.text_small).color(k.c.text_muted),
+        ChartStatus::Error(error) => text(error.clone())
+            .font(k.ty.text_small)
+            .color(k.c.danger.fg),
+        ChartStatus::Ready => text("Close prices")
+            .font(k.ty.text_small)
+            .color(k.c.text_muted),
+    }
+}
+
+/// The custom-period form, visible only when the *Custom* segment is selected.
+fn chart_custom_row(s: &ChartState, k: &Kit) -> El {
+    if s.range_index != RANGE_LABELS.len() - 1 {
+        return el();
+    }
+    let from = text_input(&s.custom_from, k.ty.body)
+        .key("custom-from")
+        .label("From")
+        .placeholder("From YYYY-MM-DD", k.c.text_faint)
+        .color(k.c.text_base)
+        .w(150.0)
+        .h(32.0)
+        .padding(8.0)
+        .radius(k.radius.md)
+        .fill(k.c.bg_base)
+        .on_edit(|s: &mut ChartState| &mut s.custom_from);
+    let to = text_input(&s.custom_to, k.ty.body)
+        .key("custom-to")
+        .label("To")
+        .placeholder("To YYYY-MM-DD", k.c.text_faint)
+        .color(k.c.text_base)
+        .w(150.0)
+        .h(32.0)
+        .padding(8.0)
+        .radius(k.radius.md)
+        .fill(k.c.bg_base)
+        .on_edit(|s: &mut ChartState| &mut s.custom_to);
+    let apply = Button::new("Apply")
+        .on_press(ChartState::apply_custom_range)
+        .build(k);
+    let error = s
+        .custom_error
+        .clone()
+        .map(|e| text(e).font(k.ty.text_small).color(k.c.danger.fg));
+
+    let mut controls = row().w_full().gap(8.0).child(from).child(to).child(apply);
+    if let Some(error) = error {
+        controls = controls.child(error);
+    }
+    controls
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rune::{Env, Runtime};
+
+    fn closes(values: &[f64]) -> Vec<f64> {
+        values.to_vec()
+    }
+
+    fn candle(time: i64, close: f64) -> provider::Candle {
+        provider::Candle { time, close }
+    }
+
+    #[test]
+    fn nearest_index_snaps_to_the_closest_candle() {
+        // 5 candles across the padded plot: step = (1000 - 24) / 4 = 244.
+        let n = 5;
+        assert_eq!(nearest_index(PLOT_PAD + 10.0, PLOT_W, n), Some(0));
+        assert_eq!(nearest_index(PLOT_PAD + 120.0, PLOT_W, n), Some(0));
+        assert_eq!(nearest_index(PLOT_PAD + 125.0, PLOT_W, n), Some(1));
+        assert_eq!(nearest_index(PLOT_W - PLOT_PAD - 1.0, PLOT_W, n), Some(4));
+        assert_eq!(
+            nearest_index(0.0, PLOT_W, n),
+            Some(0),
+            "clamped at the left edge"
+        );
+        assert_eq!(
+            nearest_index(PLOT_W, PLOT_W, n),
+            Some(4),
+            "clamped at the right edge"
+        );
+        assert_eq!(nearest_index(10.0, PLOT_W, 0), None);
+        assert_eq!(nearest_index(10.0, PLOT_W, 1), Some(0));
+    }
+
+    #[test]
+    fn points_span_the_padded_plot() {
+        let pts = series_points(&closes(&[200.0, 100.0]), PLOT_W, PLOT_H, PLOT_PAD);
+        assert_eq!(pts.len(), 2);
+        assert_eq!(
+            pts[0],
+            [PLOT_PAD, PLOT_PAD],
+            "max price sits at the top-left"
+        );
+        assert_eq!(
+            pts[1],
+            [PLOT_W - PLOT_PAD, PLOT_H - PLOT_PAD],
+            "min price sits at the bottom-right"
+        );
+    }
+
+    #[test]
+    fn a_single_point_centers_horizontally() {
+        let pts = series_points(&closes(&[42.0]), PLOT_W, PLOT_H, PLOT_PAD);
+        assert_eq!(pts.len(), 1);
+        assert_eq!(pts[0][0], PLOT_W / 2.0);
+    }
+
+    #[test]
+    fn empty_and_flat_series_do_not_panic() {
+        assert!(series_points(&[], PLOT_W, PLOT_H, PLOT_PAD).is_empty());
+        let flat = series_points(&closes(&[7.0, 7.0, 7.0]), PLOT_W, PLOT_H, PLOT_PAD);
+        assert!(
+            flat.iter()
+                .all(|p| p[1] >= PLOT_PAD && p[1] <= PLOT_H - PLOT_PAD)
+        );
+    }
+
+    #[test]
+    fn ordering_is_preserved_on_the_x_axis() {
+        let pts = series_points(&closes(&[5.0, 1.0, 3.0]), PLOT_W, PLOT_H, PLOT_PAD);
+        assert!(pts[0][0] < pts[1][0] && pts[1][0] < pts[2][0]);
+        assert!(pts[1][1] > pts[0][1], "lowest price sits lowest on screen");
+    }
+
+    #[test]
+    fn smooth_path_passes_through_the_data_points() {
+        use rune::shape::Op;
+        let pts = series_points(&closes(&[100.0, 90.0, 95.0]), PLOT_W, PLOT_H, PLOT_PAD);
+        let path = smooth_path(&pts);
+        let shape = Shape::new().stroke_path(&path, 2.0, LineCap::Round, Color::WHITE);
+        let Some(Op::Stroke { points, .. }) = shape.ops.first() else {
+            panic!("the spline strokes");
+        };
+        // The flattened curve's anchors are the data points themselves.
+        for p in &pts {
+            assert!(
+                points
+                    .iter()
+                    .any(|q| (q[0] - p[0]).abs() < 0.2 && (q[1] - p[1]).abs() < 0.2),
+                "anchor {p:?} missing: {points:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn clip_band_slices_a_polygon_and_handles_misses() {
+        let square = vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]];
+        let band = clip_band(&square, 2.0, 4.0);
+        assert_eq!(band.len(), 4, "a full band across the square");
+        assert!(band.iter().all(|p| p[1] >= 2.0 && p[1] <= 4.0));
+        assert!(clip_band(&square, 20.0, 30.0).is_empty(), "band above");
+        assert!(clip_band(&square, -5.0, -1.0).is_empty(), "band below");
+        assert_eq!(clip_band(&square, -5.0, 20.0).len(), 4, "band covers all");
+    }
+
+    #[test]
+    fn area_fill_fades_out_towards_the_bottom() {
+        use rune::shape::Op;
+        let pts = series_points(&closes(&[100.0, 90.0]), PLOT_W, PLOT_H, PLOT_PAD);
+        let line = Color {
+            r: 0.0,
+            g: 1.0,
+            b: 0.0,
+            a: 1.0,
+        };
+        let shape = area_fill(Shape::new(), &pts, line);
+        let fills: Vec<(f32, f32)> = shape
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                Op::Fill { points, color } => {
+                    assert_eq!(color.r, 0.0, "hue preserved");
+                    let mid = points.iter().map(|p| p[1]).sum::<f32>() / points.len() as f32;
+                    Some((mid, color.a))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(fills.len(), AREA_BANDS, "one fill per band");
+        for w in fills.windows(2) {
+            assert!(w[0].0 < w[1].0, "bands stacked top to bottom");
+            assert!(w[0].1 > w[1].1, "alpha decreases downwards");
+        }
+        assert!(fills[0].1 > 0.2, "strongest just under the curve");
+        assert!(fills.last().expect("bands").1 < 0.05, "gone at the bottom");
+    }
+
+    #[test]
+    fn chart_shape_draws_the_configured_line_style() {
+        use rune::shape::Op;
+        let closes = closes(&[100.0, 92.0, 96.0, 90.0]);
+        let line = Color::WHITE;
+        let stroke_points = |smoothing: ChartLine| {
+            let shape = chart_shape(&closes, line, line, None, smoothing, None);
+            // The line stroke is the shape's last stroke (after the gridlines and
+            // before the crosshair, which is absent here).
+            match shape.ops.iter().next_back() {
+                Some(Op::Stroke { points, .. }) => points.len(),
+                ops => panic!("expected a stroke, got {ops:?}"),
+            }
+        };
+        // The smoothed line is a flattened spline (more segments than data points);
+        // the straight line passes through exactly the closes.
+        assert!(stroke_points(ChartLine::Smooth) > closes.len());
+        assert_eq!(stroke_points(ChartLine::Straight), closes.len());
+    }
+
+    #[test]
+    fn drag_range_maps_the_selection_to_a_window() {
+        let mut state = ChartState::new(None);
+        state.candles = (0..5).map(|i| candle(1_000 + i, 100.0)).collect();
+
+        // A plain click (same index) is not a selection.
+        assert_eq!(drag_range(&state, 2, 2), None);
+        // Anchor and current arrive unordered: the window is ordered.
+        assert_eq!(
+            drag_range(&state, 3, 1),
+            Some(Range::Window {
+                from_ts: 1_001,
+                to_ts: 1_003
+            })
+        );
+        // Indices clamp to the series.
+        assert_eq!(
+            drag_range(&state, 0, 99),
+            Some(Range::Window {
+                from_ts: 1_000,
+                to_ts: 1_004
+            })
+        );
+    }
+
+    #[test]
+    fn apply_and_escape_round_trip_the_picker_state() {
+        let mut state = ChartState::new(None);
+        state.range_index = 2; // 1M
+        state.candles = (0..5).map(|i| candle(86_400 * i, 100.0)).collect();
+
+        assert!(
+            !apply_drag_selection(&mut state, 2, 2),
+            "a click is no zoom"
+        );
+
+        assert!(apply_drag_selection(&mut state, 1, 3));
+        assert_eq!(state.range_index, RANGE_LABELS.len() - 1, "Custom selected");
+        assert_eq!(
+            state.custom,
+            Some(Range::Window {
+                from_ts: 86_400,
+                to_ts: 86_400 * 3
+            })
+        );
+        assert_eq!(state.saved_view, Some((2, None)), "1M saved for ESC");
+        assert_eq!(state.custom_from.text, "1970-01-02", "form shows the days");
+        assert_eq!(state.custom_to.text, "1970-01-04");
+
+        assert!(restore_saved_view(&mut state));
+        assert_eq!(state.range_index, 2, "back to the picker's mode");
+        assert_eq!(state.custom, None);
+        assert_eq!(state.saved_view, None, "one-shot restore");
+        assert!(!restore_saved_view(&mut state), "nothing left to restore");
+    }
+
+    #[test]
+    fn chart_shape_draws_the_selection_band() {
+        use rune::shape::Op;
+        let closes = closes(&[100.0, 92.0, 96.0, 90.0]);
+        let line = Color::WHITE;
+        let rects = |drag: Option<(usize, usize)>| {
+            chart_shape(&closes, line, line, None, ChartLine::Smooth, drag)
+                .ops
+                .iter()
+                .filter(|op| matches!(op, Op::Rect { .. }))
+                .count()
+        };
+        assert_eq!(rects(None), 0, "no drag: no band");
+        assert_eq!(rects(Some((0, 2))), 1, "drag: one band");
+        assert_eq!(rects(Some((2, 0))), 1, "order does not matter");
+    }
+
+    #[test]
+    fn line_color_follows_the_trend() {
+        let k = Kit::neutral(true);
+        assert_eq!(chart_line_color(&closes(&[10.0, 11.0]), &k), k.c.success.fg);
+        assert_eq!(chart_line_color(&closes(&[11.0, 10.0]), &k), k.c.danger.fg);
+    }
+
+    #[test]
+    fn chart_geometry_tracks_size_and_keeps_position() {
+        let mut state = ChartState::new(None);
+        assert!(
+            apply_geometry(&mut state, [1280, 800], 2.0, false),
+            "first sample applies"
+        );
+        let window = state.window.expect("geometry recorded");
+        assert_eq!(window.position, None, "geometry alone has no position");
+        assert_eq!(window.size, [1280, 800]);
+        assert_eq!(window.scale, 2.0);
+
+        // A placement later recorded keeps its position through further samples.
+        state.window = Some(persist::WindowBox {
+            position: Some([100, 200]),
+            ..window
+        });
+        assert!(
+            !apply_geometry(&mut state, [1280, 800], 2.0, false),
+            "an unchanged sample is ignored"
+        );
+        assert!(
+            apply_geometry(&mut state, [1000, 700], 2.0, false),
+            "resize applies"
+        );
+        assert_eq!(
+            state.window.expect("kept").position,
+            Some([100, 200]),
+            "position survives a resize"
+        );
+    }
+
+    #[test]
+    fn restore_view_applies_the_saved_picker_state() {
+        let mut state = ChartState::new(None);
+        restore_view(&mut state, None);
+        assert_eq!(state.range_index, 0, "no saved state: default 1D");
+
+        restore_view(&mut state, Some((4, None)));
+        assert_eq!(state.range_index, 4, "preset index restored");
+
+        let from = time::days_from_civil(2026, 1, 5);
+        let to = time::days_from_civil(2026, 1, 9);
+        restore_view(
+            &mut state,
+            Some((
+                7,
+                Some(Range::Custom {
+                    from_days: from,
+                    to_days: to,
+                }),
+            )),
+        );
+        assert_eq!(state.range_index, 7);
+        assert_eq!(
+            state.custom,
+            Some(Range::Custom {
+                from_days: from,
+                to_days: to,
+            })
+        );
+        assert_eq!(state.custom_from.text, "2026-01-05", "date field restored");
+        assert_eq!(state.custom_to.text, "2026-01-09");
+    }
+
+    #[test]
+    fn chart_state_resolves_its_active_range() {
+        let mut state = ChartState::new(None);
+        assert_eq!(state.active_range(), Some(Range::Day1));
+        state.range_index = 6;
+        assert_eq!(state.active_range(), Some(Range::Year5));
+        state.range_index = 7;
+        assert_eq!(state.active_range(), None, "custom needs an applied window");
+        state.custom = Some(Range::Custom {
+            from_days: 0,
+            to_days: 1,
+        });
+        assert_eq!(
+            state.active_range(),
+            Some(Range::Custom {
+                from_days: 0,
+                to_days: 1
+            })
+        );
+    }
+
+    #[test]
+    fn apply_custom_range_validates_and_applies() {
+        let mut state = ChartState::new(None);
+        state.symbol = "AAPL".into();
+        state.custom_from = TextEdit::new("2026-01-05");
+        state.custom_to = TextEdit::new("2026-01-09");
+        state.apply_custom_range();
+        assert_eq!(
+            state.custom,
+            Some(Range::Custom {
+                from_days: time::days_from_civil(2026, 1, 5),
+                to_days: time::days_from_civil(2026, 1, 9),
+            })
+        );
+        assert_eq!(state.custom_error, None);
+
+        state.custom_from = TextEdit::new("nope");
+        state.apply_custom_range();
+        assert_eq!(
+            state.custom_error,
+            Some("From must be YYYY-MM-DD".to_string())
+        );
+
+        state.custom_from = TextEdit::new("2026-02-01");
+        state.apply_custom_range();
+        assert_eq!(
+            state.custom_error,
+            Some("From must not be after To".to_string())
+        );
+    }
+
+    #[test]
+    fn axis_legend_maps_fractions_and_timestamps() {
+        let candles: Vec<provider::Candle> = (0..5)
+            .map(|i| provider::Candle {
+                time: 86_400 * i as i64,
+                close: 100.0 + i as f64,
+            })
+            .collect();
+        let legend = axis_legend(&candles);
+        assert_eq!(legend.y.len(), 5);
+        // Y levels sit at uniform fractions (i + 0.5) / 5 of the full height.
+        for (i, (top, _)) in legend.y.iter().enumerate() {
+            assert!(
+                (top - (i as f32 + 0.5) / GRID_LINES as f32).abs() < 1e-6,
+                "level {i} at {top}"
+            );
+        }
+        // Prices descend from near the maximum to near the minimum (the first
+        // and last gridlines sit half a slice inside the plot, so they are not
+        // exactly the extremes — the footer shows Low/High for that).
+        let prices: Vec<f64> = legend.y.iter().map(|(_, p)| *p).collect();
+        assert!(prices.iter().cloned().fold(f64::INFINITY, f64::min) > 99.0);
+        assert!(prices.iter().cloned().fold(f64::NEG_INFINITY, f64::max) < 105.0);
+        assert!(prices.windows(2).all(|w| w[0] > w[1]), "top = max");
+
+        // X ticks at the candle indices nearest the five uniform positions.
+        assert_eq!(legend.x, vec![0, 1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn axis_legends_render_on_the_first_frame() {
+        let mut rt = Runtime::new(
+            ChartState::new(None),
+            window_view,
+            (960.0, 600.0),
+            Env::new(true, 1.0),
+        );
+        rt.update(|s, _| {
+            s.symbol = "AAPL".into();
+            s.range_index = 2; // 1M: daily series, so the X legend shows dates
+            s.status = ChartStatus::Ready;
+            s.candles = (0..5)
+                .map(|i| provider::Candle {
+                    time: 86_400 * i as i64,
+                    close: 100.0 + i as f64,
+                })
+                .collect();
+        });
+        rt.frame(0.0); // no layout round-trip: the labels are in equal slices
+        let texts: Vec<String> = rt
+            .elements()
+            .iter()
+            .filter_map(|e| e.text.clone())
+            .collect();
+        // Gridline prices at fractions 0.1..0.9 of the plot height (2 d.p.).
+        for expected in ["103.70", "102.85", "102.00", "101.15", "100.30"] {
+            assert!(
+                texts.iter().any(|t| t == expected),
+                "axis label {expected}: {texts:?}"
+            );
+        }
+        for expected in ["1970-01-01", "1970-01-05"] {
+            assert!(
+                texts.iter().any(|t| t == expected),
+                "x label {expected}: {texts:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_price_axis_sits_on_the_configured_side() {
+        fn label_and_plot(sides: YAxisSide) -> (f32, f32) {
+            let mut state = ChartState::new(None);
+            state.symbol = "AAPL".into();
+            state.y_axis = sides;
+            state.status = ChartStatus::Ready;
+            state.candles = (0..5)
+                .map(|i| provider::Candle {
+                    time: 86_400 * i as i64,
+                    close: 100.0 + i as f64,
+                })
+                .collect();
+            let mut rt = Runtime::new(state, window_view, (960.0, 600.0), Env::new(true, 1.0));
+            rt.frame(0.0);
+            let elements = rt.elements();
+            let label = elements
+                .iter()
+                .find(|e| e.text.as_deref() == Some("102.00"))
+                .expect("gridline label");
+            let canvas = elements
+                .iter()
+                .find(|e| {
+                    e.key
+                        .as_deref()
+                        .is_some_and(|k| k.starts_with("chart-canvas-"))
+                })
+                .expect("canvas");
+            (label.rect[0], canvas.rect[0])
+        }
+
+        let (label_x, canvas_x) = label_and_plot(YAxisSide::Left);
+        assert!(
+            label_x < canvas_x,
+            "left axis label at {label_x}, plot at {canvas_x}"
+        );
+        let (label_x, canvas_x) = label_and_plot(YAxisSide::Right);
+        assert!(
+            label_x > canvas_x,
+            "right axis label at {label_x}, plot at {canvas_x}"
+        );
+    }
+
+    #[test]
+    fn the_chart_window_renders_its_symbol() {
+        let mut state = ChartState::new(None);
+        state.symbol = "AAPL".into();
+        let mut rt = Runtime::new(state, window_view, (960.0, 600.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let texts: Vec<String> = rt
+            .elements()
+            .iter()
+            .filter_map(|e| e.text.clone())
+            .collect();
+        assert!(texts.iter().any(|t| t == "AAPL"), "title: {texts:?}");
+        assert!(
+            texts.iter().any(|t| t == "Loading…"),
+            "fetch in flight: {texts:?}"
+        );
+
+        rt.update(|s, _| {
+            s.status = ChartStatus::Ready;
+            s.candles = vec![candle(1_000, 100.0), candle(2_000, 110.0)];
+        });
+        rt.frame(0.0);
+        let elements = rt.elements();
+        let keys: Vec<Option<&str>> = elements.iter().map(|e| e.key.as_deref()).collect();
+        assert!(keys.contains(&Some("chart-title")), "{keys:?}");
+        assert!(
+            keys.iter()
+                .any(|k| k.is_some_and(|k| k.starts_with("chart-canvas-"))),
+            "{keys:?}"
+        );
+        assert!(keys.contains(&Some("chart-axis")), "{keys:?}");
+        let texts: Vec<String> = rt
+            .elements()
+            .iter()
+            .filter_map(|e| e.text.clone())
+            .collect();
+        assert!(
+            texts.iter().any(|t| t == "110.00"),
+            "latest price: {texts:?}"
+        );
+    }
+
+    #[test]
+    fn the_crosshair_follows_the_pointer_and_clears_on_leave() {
+        let mut rt = Runtime::new(
+            ChartState::new(None),
+            window_view,
+            (960.0, 600.0),
+            Env::new(true, 1.0),
+        );
+        rt.update(|s, _| {
+            s.symbol = "AAPL".into();
+            s.status = ChartStatus::Ready;
+            s.candles = (0..5)
+                .map(|i| candle(1_000 + i, 100.0 + i as f64))
+                .collect();
+        });
+        rt.frame(0.0);
+
+        let canvas = rt
+            .elements()
+            .into_iter()
+            .find(|e| {
+                e.key
+                    .as_deref()
+                    .is_some_and(|k| k.starts_with("chart-canvas-"))
+            })
+            .expect("canvas mounted");
+        let [x, y, w, h] = canvas.rect;
+        rt.pointer_move(x + w * 0.9, y + h / 2.0);
+        rt.frame(0.0);
+        let hovered = rt.state.hover.expect("crosshair tracks the pointer");
+        assert!(hovered >= 3, "90 % across a 5-point plot: {hovered}");
+        let texts: Vec<String> = rt
+            .elements()
+            .iter()
+            .filter_map(|e| e.text.clone())
+            .collect();
+        assert!(
+            texts.iter().any(|t| t == "104.00"),
+            "readout shows the hovered price: {texts:?}"
+        );
+
+        rt.pointer_leave();
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.hover, None,
+            "leaving the plot clears the crosshair"
+        );
+    }
+
+    #[test]
+    fn a_drag_selects_a_period_and_escape_restores_the_previous_one() {
+        use rune::{Key, KeyEvent, Mods};
+        let mut rt = Runtime::new(
+            ChartState::new(None),
+            window_view,
+            (960.0, 600.0),
+            Env::new(true, 1.0),
+        );
+        // The runtime test bypasses AppSpec: wire the app key handler by hand.
+        rt.on_key = Some(chart_key);
+        rt.update(|s, _| {
+            s.symbol = "AAPL".into();
+            s.range_index = 2; // 1M
+            s.status = ChartStatus::Ready;
+            s.candles = (0..5)
+                .map(|i| candle(86_400 * i, 100.0 + i as f64))
+                .collect();
+        });
+        rt.frame(0.0);
+        let canvas = rt
+            .elements()
+            .into_iter()
+            .find(|e| {
+                e.key
+                    .as_deref()
+                    .is_some_and(|k| k.starts_with("chart-canvas-"))
+            })
+            .expect("canvas mounted");
+        let [x, y, w, h] = canvas.rect;
+
+        // Press at 20 % of the plot, drag to 60 %, release: a custom window applies.
+        rt.pointer_down(x + w * 0.2, y + h / 2.0);
+        rt.frame(0.0);
+        rt.pointer_move(x + w * 0.6, y + h / 2.0);
+        rt.frame(0.0);
+        assert!(rt.state.drag.is_some(), "drag in progress");
+        rt.pointer_up(x + w * 0.6, y + h / 2.0);
+        rt.frame(0.0);
+        assert_eq!(rt.state.drag, None, "drag finished");
+        assert_eq!(
+            rt.state.range_index,
+            RANGE_LABELS.len() - 1,
+            "Custom selected"
+        );
+        assert_eq!(
+            rt.state.custom,
+            Some(provider::Range::Window {
+                from_ts: 86_400,
+                to_ts: 86_400 * 2
+            })
+        );
+        assert_eq!(rt.state.saved_view, Some((2, None)), "1M saved for ESC");
+
+        // ESC restores the picker's mode; a second ESC is a no-op.
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert_eq!(rt.state.range_index, 2);
+        assert_eq!(rt.state.custom, None);
+        assert_eq!(rt.state.saved_view, None);
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert_eq!(rt.state.range_index, 2, "nothing left to restore");
+    }
+
+    #[test]
+    fn errors_render_in_the_chart_window() {
+        let mut rt = Runtime::new(
+            ChartState::new(None),
+            window_view,
+            (960.0, 600.0),
+            Env::new(true, 1.0),
+        );
+        rt.update(|s, _| {
+            s.symbol = "BOGUS".into();
+            s.status = ChartStatus::Error("no data for BOGUS".into());
+            s.range_index = 7;
+        });
+        rt.frame(0.0);
+        let elements = rt.elements();
+        let keys: Vec<Option<&str>> = elements.iter().map(|e| e.key.as_deref()).collect();
+        assert!(keys.contains(&Some("custom-from")), "custom form: {keys:?}");
+        let texts: Vec<String> = rt
+            .elements()
+            .iter()
+            .filter_map(|e| e.text.clone())
+            .collect();
+        assert!(texts.iter().any(|t| t == "no data for BOGUS"), "{texts:?}");
+    }
+}

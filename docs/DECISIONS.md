@@ -1,0 +1,511 @@
+# Architecture Decision Records
+
+Every entry records a decision, its context, the alternatives considered and the
+consequences. Newest at the bottom. Update this file with every significant change.
+
+## D-001 — UI framework: Rune (`anomalyco/rune`), pinned to the `dev` branch
+
+**Date:** initial scaffold · **Status:** accepted
+
+Rune is a native GPU-rendered Rust UI framework (macOS/Windows/Linux/iOS/web) with its
+own renderer, text and layout stack, and a headless CLI (`--snap`, `--tree`) for
+verifying UI without a display.
+
+- **Pin strategy:** `rune` and `rune-kit` are git dependencies pinned to a specific
+  commit of Rune's `dev` branch (never rewritten), and the workspace root `Cargo.toml`
+  mirrors Rune's `[patch.crates-io]` table (winit, sctk-adwaita, parley_engine,
+  wgpu-hal, naga, accesskit_*) at the same URL and rev. Cargo does not inherit patches
+  from a dependency; omitting one breaks compilation (winit/sctk-adwaita) or
+  accessibility/graphics behaviour.
+- **Consequence:** bumps are explicit: new SHA on all 10 lines, then `cargo check`
+  and check for "Patch … was not used" warnings.
+
+## D-002 — Data source: Yahoo Finance `v8/finance/chart` endpoint
+
+**Date:** initial scaffold · **Status:** accepted
+
+Quotes come from `https://query1.finance.yahoo.com/v8/finance/chart/{symbol}?interval=1d&range=1d`.
+
+- The newer `v7/finance/quote` batch endpoint requires cookie + crumb handshaking and
+  frequently rejects unauthenticated clients; the chart endpoint serves live market
+  metadata (price, previous close, day low/high, currency, name) with no
+  authentication, verified experimentally.
+- One request per symbol, in parallel background threads. A batch endpoint would be
+  one request for all symbols but is not reliably accessible unauthenticated.
+- Symbols are percent-encoded for the URL path (`^FCHI` → `%5EFCHI`).
+- The endpoint is undocumented and unofficial; parsing is defensive (`Option` fields
+  everywhere) and covered by unit tests with recorded fixtures. Live network tests are
+  marked `#[ignore]` and run explicitly with `cargo test -- --ignored`.
+
+## D-003 — Networking: blocking `ureq` on background threads + `AppHandle::update`
+
+**Date:** initial scaffold · **Status:** accepted
+
+Each refresh cycle spawns one thread per symbol; each thread calls the blocking
+`ureq` client (10 s global timeout, shared `OnceLock<Agent>`) and lands its result on
+the UI thread with `AppHandle::update`. A `generation` counter in state drops results
+from superseded cycles.
+
+- Alternatives considered: `rune::Latest` (rejected — it keeps only the *newest*
+  answer, so N concurrent per-symbol fetches would drop all but the last), `tokio` +
+  `reqwest` (rejected — an async runtime is overkill for one request per symbol per
+  30 s, and `Latest`/threads are Rune's documented pattern for this), `std::sync::mpsc`
+  worker channel (rejected — `AppHandle::update` already marshals to the UI thread and
+  wakes the loop).
+- **Consequence:** up to N short-lived threads per cycle (N = watchlist size, single
+  digits); acceptable for this app's scale. Errors are returned as `String` values and
+  rendered inline on the row, never unwrapped or swallowed.
+
+## D-004 — Spreadsheet UI: `rune_kit::Table` + `TableState`
+
+**Date:** initial scaffold · **Status:** accepted
+
+The watchlist is a `rune_kit::Table` (virtualised, sortable, resizable, zebra rows,
+keyboard navigation, ARIA `grid` roles) with `TableState` kept in app state.
+
+- Sort order is owned by the app: `on_sort` re-sorts the `Vec<Row>` (`sort_rows`),
+  text columns via `rune_kit::natural_cmp`, numeric columns via `partial_cmp` with
+  missing values last. The table only displays the order the app holds.
+- Row removal uses the kit's context-menu pattern: `El::on_secondary_press` on each
+  mounted row stores `(symbol, PointerPress)` in state; `context_menu(..)` +
+  `rune_kit::root(body, layer)` render the menu; selecting *Remove* drops the row.
+- Kit builders take `'static` closures, so the `Kit` is cloned into the cell closure.
+- Changes/decreases are coloured with the kit's semantic `success`/`danger` tokens so
+  they follow the active theme.
+
+## D-005 — Refresh scheduling: `Tx::wake_after` + `AppSpec::poll`
+
+**Date:** initial scaffold · **Status:** accepted
+
+`poll` runs at the start of each frame and on `wake_after` deadlines. When the watchlist
+is idle (`pending == 0`) and 30 s have elapsed since the last cycle (or a button set
+`refresh_due`), `poll` starts a refresh and re-arms `wake_after(30s)`; the completion
+`update` also re-arms when the last result lands.
+
+- Alternatives considered: a dedicated timer thread (rejected — Rune coalesces
+  `wake_after` deadlines without a timer thread, per its docs), re-fetching inside
+  `poll` directly (rejected — `poll` runs on the UI thread; blocking there is
+  explicitly warned against by Rune).
+- **Consequence:** zero polling while idle: the shell sleeps until the earliest
+  deadline, and a poll that re-arms itself costs one poll per interval, not per frame.
+
+## D-006 — Theme: `Kit::neutral` following the system appearance
+
+**Date:** initial scaffold · **Status:** accepted
+
+The UI uses `rune_kit::Kit::neutral(cx.system_dark())` — the kit's built-in neutral
+theme — rather than the OpenCode theme crate.
+
+- Keeps dependencies minimal (no `rune-theme-opencode` fonts/assets) while all
+  components read semantic tokens (`k.c.text_muted`, `k.c.success.fg`, `k.radius.md`).
+- A custom theme (e.g. a `Theme::from_json` palette) can be swapped in later without
+  touching component code.
+- **Consequence:** typography is the neutral type scale; window follows the system
+  light/dark preference at startup.
+
+## D-007 — Language: English-only UI and docs (i18n deferred)
+
+**Date:** initial scaffold · **Status:** accepted
+
+All code, comments, UI strings and documentation are in English. Internationalisation
+is deliberately deferred: Rune ships an `rune-i18n` crate and the kit has localised
+component scenes, so a later migration would introduce `rune-i18n` message lookup in
+one pass without restructuring the view code.
+
+## D-008 — Charts: canvas `Shape` drawing, preset + custom ranges
+
+**Date:** chart feature · **Status:** accepted (superseded in part by D-009, D-016)
+
+Clicking a watchlist row (or pressing Return/Space on it) opens the chart; the range
+picker, custom period and crosshair are described in D-009.
+
+- **Data:** the same chart endpoint serves series — preset ranges map to
+  `range/interval` pairs (`1d/5m`, `5d/15m`, `1mo/1d`, `6mo/1d`, `ytd/1d`, `1y/1d`,
+  `5y/1wk`, verified live); a custom period sends `period1`/`period2` (inclusive day
+  bounds, days since the epoch) with the granularity chosen from the span
+  (≤5 d → 15 m, ≤180 d → 1 d, else 1 wk). Points with a `null` close are dropped.
+- **Rendering:** one `canvas(Shape)` with a 1000×400 view box stretched to the element:
+  a translucent area fill under a 2 pt round-cap polyline. Colour follows the trend
+  (kit `success`/`danger`). Min/max/first/last values live in a footer row — the canvas
+  paints no text.
+- **Dates without a date crate:** `src/time.rs` implements Hinnant's
+  `days_from_civil`/`civil_from_days`, strict `YYYY-MM-DD` parsing and UTC axis
+  formatting (`HH:MM` for intraday ranges, `YYYY-MM-DD` otherwise); round-trip unit
+  tests cover leap years and epoch boundaries.
+- **Stale answers:** each chart fetch bumps a `generation`; answers landing after a
+  range switch or a close are dropped on the UI thread, mirroring the watchlist
+  refresh (D-003, D-005).
+- **Alternatives considered:** embedding a plotting crate (rejected — Rune's canvas is
+  first-class and keeps the GPU pipeline single-stack); rendering the chart into a
+  `Pixels` bitmap on the CPU (rejected — wasteful and blurry when scaled); a `Dialog`
+  overlay (rejected — the request is a full screen, and the table stays mounted in the
+  tree anyway when hidden).
+## D-009 — Chart window: a second Rune window with a pointer-driven crosshair
+
+**Date:** separate chart window · **Status:** accepted
+
+The chart moved out of the watchlist view into its own window, and the chart gained a
+Yahoo/Google-Finance-style crosshair.
+
+- **One window per symbol:** the watchlist is the only factory window; each click opens
+  a dedicated chart window through `rune::open_window(WindowSpec::from_app("chart-{SYMBOL}",
+  chart::app_for(symbol)))` — one independent `App`/`ChartState` per symbol. The window
+  key deduplicates: `open_window` skips a key that is already open, and the watchlist
+  keeps the `WindowHandle`s so a repeated click calls `open()` (bring forward) instead.
+  `AppSpec::new` takes a `&'static str` title, so each window leaks one short title
+  string (bounded by the symbols plotted in a session). Closing behaviour: the event
+  loop ends when the watchlist and all chart windows are closed.
+- **Standalone chart mode:** `--chart SYMBOL` runs a single chart window directly; the
+  flag is stripped from the arguments Rune parses, which keeps headless `--snap`
+  verification working for charts (`rune::open_window` opens nothing in headless runs).
+- **Why not one shared state:** Rune gives each window its own retained tree and app
+  state; the handle-forwarding pattern is the documented way to share an application
+  service across windows, keeps both views independent, and lets the chart outlive
+  watchlist interactions.
+- **Crosshair:** the canvas tracks `El::on_pointer_move_local` (element-local points,
+  mapped onto the 1000×400 view box) and clears on `El::on_hover_change(false)`. The
+  hovered x snaps to the nearest candle; the Shape gains a vertical and a horizontal
+  hairline plus a highlighted dot, and the header readout (price, per-point change,
+  timestamp) shows the hovered point, else the latest one — mirroring how Yahoo Finance
+  updates its top readout while hovering.
+- **Axis legends:** the canvas cannot draw text, so the legends are absolutely
+  positioned text elements over the plot. `axis_legend` computes view-box fractions:
+  five horizontal gridlines with their price labels on the right edge, and five
+  timestamp ticks under the plot (`HH:MM` intraday, `YYYY-MM-DD` otherwise). The
+  canvas's laid-out size arrives through `El::on_layout` one frame after mount, so
+  labels render from the second frame; the chart frame reserves a 26 pt bottom band so
+  the X labels are not clipped.
+- **Stale-view heuristic (Rune debug):** a view must not contain text that changes by
+  itself between rebuilds — the watchlist status originally derived "updated Ns ago"
+  from `Instant::elapsed()` at view time, which tripped Rune's `Tx::live_only` check
+  when any live-only event (pointer move over a menu) ran after a second had passed.
+  The last-update time is now formatted once, when a refresh cycle completes, and kept
+  in state.
+- **Not implemented (deliberately):** pan/zoom of the plot (Rune's `Live` camera pattern
+  is the natural follow-up) and a floating tooltip at the cursor (the header readout
+  plus the axis legends cover the X/Y detail request). Drag-to-zoom landed later — see
+  D-016's drag selection.
+
+## D-010 — Session persistence: YAML state file, per-window save hooks
+
+**Date:** session persistence · **Status:** accepted
+
+The watchlist, the watchlist window's geometry and the open chart windows (with their
+positions) are saved automatically and restored at launch.
+
+- **Format and location:** one YAML file,
+  `$XDG_CONFIG_HOME/rustytrade/state.yaml` (or `$HOME/.config/...`), overridable with
+  `RUSTYTRADE_STATE`. YAML keeps the file hand-editable (serde_yaml, D-002's
+  "no date/config crates beyond need" spirit excepted by the explicit feature request);
+  a corrupt or unreadable file falls back to an empty state with the reason on stderr
+  rather than blocking launch. Geometry is stored as physical pixels plus the scale
+  (`persist::WindowBox`), mirroring `rune::WindowPlacement`, which is not `Serialize`.
+- **Who saves what:** the watchlist app saves its membership (on add/remove, flagged
+  through `poll`, plus an authoritative save in `App::on_quit` so the file always
+  reflects the last session, even when nothing changed during it) and its own window
+  placement; each chart app saves its own entry —
+  `App::on_placement` records the geometry, `App::on_close` removes the entry, and
+  `App::on_quit` sets a flag so a close during app quit *keeps* the entry (the chart
+  should reopen next launch; `rune::quitting()` covers hook ordering). The watchlist
+  records a fresh chart entry as soon as it opens the window, so even Wayland persists
+  which windows were open.
+- **Wayland geometry:** the Wayland protocol exposes no global window coordinates to
+  clients — winit's `outer_position` returns `Err`, so `App::on_placement` never fires
+  there and positions cannot be observed at all. Every window therefore also registers
+  `App::on_window_geometry`, which samples size, scale and maximized state (those work
+  on Wayland) and merges them into the saved box, keeping any position (X11/macOS report
+  both hooks; the samples agree). Restoring applies the saved size and maximized state
+  even without a position. Full position persistence needs X11: run
+  `env -u WAYLAND_DISPLAY cargo run` (XWayland) — winit then picks the X11 backend and
+  `on_placement` reports moves.
+- **Cross-window bookkeeping:** chart apps cannot reach the watchlist's state, so a
+  user-closed chart pushes its symbol onto a queue (`persist::note_chart_closed`)
+  that `poll` drains to drop the stale `WindowHandle` — otherwise a later click on
+  that symbol would call `open()` on a closed window, which Rune keeps closed.
+- **Debouncing:** placement events fire continuously during a drag; saves coalesce
+  through a 500 ms quiet period (`tx.wake_after` + `poll`, D-005's pattern) instead of
+  writing per event. Every save is a load-modify-write of the whole file under a
+  global mutex, so concurrent writers (watchlist + several chart windows) cannot lose
+  one another's entries.
+- **Restore:** the watchlist app opens through `App::window_placement`; restored chart
+  windows open from the first `poll` with `WindowSpec::window_placement` (or
+  `options.physical_size` when no position was ever reported). Headless `--snap` runs
+  and tests never write the state file (persistence is skipped when the app has no
+  handle; tests exercise `persist` through explicit paths).
+- **Save errors** surface in the watchlist status line ("State save failed: …"), never
+  swallowed.
+- **Alternatives considered:** JSON (rejected — less hand-editable; the schema is
+  user-facing by design), one file per window (rejected — needless complexity at this
+  scale), saving only at quit via `on_quit` (rejected — a crash would lose the whole
+  session; incremental debounced saves are strictly more robust).
+
+## D-011 — Menu bar: in-app kit `Menu` (Rune's native menus are macOS-only)
+
+**Date:** in-app menu bar · **Status: accepted**
+
+The watchlist shows a menu bar (File / View) above the title: a File menu with
+*Quit RustyTrade* (`Tx::quit`) and a View menu with *Refresh now*. App-level keys
+`Ctrl+Q` (quit) and `Ctrl+R` (refresh) work in every window via `AppSpec::on_key`
+(`KeyEvent::is_command` matches Cmd on macOS, Ctrl elsewhere); the chart app binds
+Ctrl+Q the same way.
+
+- **Why not a native menu bar:** Rune's `App::set_menu`/`menu_item` return
+  `MenuError::Unsupported` off macOS (checked in Rune's `native_menu` module), so a
+  native menu bar is impossible on Linux/Windows today.
+- **Pattern:** the kit's `Menu` with a `Button` trigger, controlled `open` state
+  (`State.open_menu: Option<MenuBar>`, `Placement::BottomStart`), same as the
+  kit-gallery menu stories and the existing row context menu. One menu open at a
+  time; the modal layer takes the first click on another trigger (closes), the second
+  opens it — headless runtime tests pin both behaviours and the shortcut handler.
+- **Alternatives considered:** waiting for Rune's native menus on Linux (rejected —
+  the user cannot close the app today); a custom titlebar with drawn close controls
+  (rejected — replaces working native decorations instead of adding a menu).
+
+## D-012 — Quote sheets: descriptor files, solo charts, native file dialogs
+
+**Date:** descriptor-backed quote sheets · **Status:** accepted
+
+Quote-sheet windows show a named list of quotes backed by a YAML *descriptor* file
+(`name:`, `symbols:`; `src/descriptor.rs`). They are opened from the watchlist's File
+menu (*New quote sheet* for an untitled session-only sheet, *Open descriptor…* through
+Rune's XDG-portal file chooser with Rune's `native-file-dialog` feature, now enabled)
+and restored at launch from the session state (`sheets:` entries with the descriptor
+path plus geometry, same debounced placement pattern as charts).
+
+- **One app per sheet:** `quote::app_for(path, descriptor, load_error, persist_state)`
+  — the same fetch cycle as the watchlist (D-003/D-005), its own table (reusing
+  `sheet::cell` and `sort_row_list`, extracted for the purpose), and its own File menu
+  (Refresh `Ctrl+R`, Save `Ctrl+S`, Save as `Ctrl+Shift+S` via `Tx::save_file`, Close
+  window `Ctrl+W`). A sheet saved for the first time becomes persistent (state-file
+  entry written on save); an untitled window lives only for the session and closing it
+  discards it.
+- **Close bookkeeping:** the same cross-app pattern as charts (D-010) — the sheet's
+  `on_close` removes its state-file entry and pushes its path onto a queue the
+  watchlist drains to drop the stale `WindowHandle`; `on_quit` marks quitting so an
+  app quit keeps the entry. Untitled sheets never touch the state file.
+- **Solo charts:** *File → New chart…* opens a kit `Dialog` with a symbol field and
+  opens the chart window without touching the watchlist (`open_solo_chart`): the
+  chart's own app persists it, exactly like a row-opened chart. Row clicks in quote
+  sheets open the same solo charts.
+- **File dialogs:** Rune's native dialogs are opt-in (`native-file-dialog` feature);
+  on Linux they go through the XDG desktop portal FileChooser (GNOME/KDE). Cancel and
+  portal errors surface in the status line, never swallowed.
+- **Alternatives considered:** embedding the sheet table in the watchlist window as
+  tabs (rejected — the request is separate windows, and Rune's per-window state model
+  already fits); storing sheet contents in the session state instead of descriptor
+  files (rejected — the user asked for portable, hand-editable descriptor files).
+
+## D-013 — Symbol verification: a quote is added only if Yahoo knows it
+
+**Date:** verified symbol adds · **Status:** accepted
+
+Adding a symbol (watchlist input, quote-sheet input, *New chart…* dialog) checks the
+symbol against the live chart endpoint before it becomes a row or opens a window. On
+success the row is added (sorted into place) and the session state is marked dirty; on
+failure nothing is added and the error (e.g. "no data for SGO (unknown or delisted
+symbol)") shows in the status line or the dialog, which stays open. While checking,
+the status line shows "Checking SGO…". Rows restored from the state file or the
+default watchlist are not re-verified. Headless runs (no app handle) and tests add
+immediately and never touch the network; the landing logic
+(`land_verification`) is factored so tests drive it directly.
+
+- **Consequence:** adding a symbol now costs one round-trip (~200 ms); a network
+  outage blocks adding symbols — the same trade-off as every network-first feature of
+  this app. Re-checks of the same symbol while one is in flight are deduplicated.
+- **Label fallback:** when the check fails (or the input is not a symbol format at
+  all, e.g. "Apple Inc"), the search endpoint (`v1/finance/search`, quotesCount=10)
+  suggests watchable matches (EQUITY/ETF/INDEX/CRYPTOCURRENCY/CURRENCY/MUTUALFUND;
+  options and futures filtered out) in a "did you mean" dialog — symbol, name,
+  exchange per row; picking one adds it directly (it exists by construction). A
+  sequence counter drops stale answers when several searches race; no matches keep
+  the original error ("No quote found for '…'"). Applies to the watchlist and
+  quote-sheet inputs.
+
+## D-014 — News windows: Yahoo search endpoint, per-symbol windows
+
+**Date:** news windows · **Status:** accepted
+
+News windows show the recent stories about one symbol, from Yahoo's public search
+endpoint (`v1/finance/search?q={symbol}&newsCount=10`, same unauthenticated family as
+the chart endpoint, D-002). Entries missing a title or link are dropped; a missing
+publisher or timestamp degrades to an empty field (stderr note), never an error.
+
+- **Entry points:** the watchlist row context menu (*News for {symbol}*) and a *News*
+  button in every chart window header. One window per symbol, key `news-{symbol}`;
+  a repeated open is a no-op.
+- **Lifecycle:** `src/news.rs` follows the chart-window pattern (D-009/D-010):
+  background fetch landing through `AppHandle::update`, a generation counter dropping
+  stale answers, debounced placement saves, and `on_close`/`on_quit` bookkeeping in
+  the state file (`news:` entries). A process-global registry of open symbols (shared
+  across the watchlist and chart apps, which cannot see each other's state) keeps a
+  repeated open from clobbering the saved geometry with a default entry — the same
+  role the watchlist's handle maps play for charts. Reopening a closed window reuses
+  its last saved placement.
+- **Refresh:** on open, on demand, and every five minutes (`Tx::wake_after`, D-005).
+- **In-app reading:** clicking a headline opens the article in the same window (a
+  keyed `news-content` subtree swaps between list and reading view; Rune's tree diff
+  keeps unkeyed swapped root children mounted during their exit animation, and
+  `elements()` includes them, so tests wait it out). The page's paragraphs are fetched
+  (2 MB read cap) and extracted heuristically (`quotes::extract_article`: strip tags,
+  decode entities, drop navigation/boilerplate by length and keyword) — no HTML-parsing
+  dependency. *Browser* remains available in the reading view's header
+  (`Tx::open_url`); *← Headlines* closes the article. A fetch result for a stale link
+  is dropped if another article was opened meanwhile.
+- **Alternatives considered:** an RSS/Atom parser (rejected — a second dependency and
+  a second data source when the search endpoint already serves curated per-symbol
+  news); embedding headlines in the watchlist rows (rejected — the table has no room
+  and the user asked for a window).
+
+## D-015 — Provider abstraction: one `MarketProvider` trait, Yahoo as first implementation
+
+**Date:** provider abstraction layer · **Status:** accepted
+
+All market data (quotes, candle series, symbol search, news) flows through the
+`MarketProvider` trait in `src/provider.rs`; `src/yahoo.rs` implements it (the former
+`src/quotes.rs`, moved verbatim). The UI windows call `provider::provider()`, a
+process-wide `OnceLock<Yahoo>` accessor — the single place to select or construct
+another source later.
+
+- **One trait, not four:** quotes, candles, search and news are one capability set
+  that any market-data source plausibly covers; a source missing one capability
+  returns `Err("not supported by {name}")` instead of panicking. Separate traits
+  would only pay off if sources came à la carte, which is not the use case.
+- **Domain types stay source-agnostic:** `Quote`, `Candle`, `Range`, `NewsItem`,
+  `SymbolMatch` moved to `provider.rs` unchanged, so UI code never touches wire
+  formats. `Range::is_intraday` (axis formatting) is generic; the range →
+  `range/interval`/`period1/period2` mapping is Yahoo-specific and moved into
+  `yahoo.rs`.
+- **Article reading is not in the trait:** any headline is an HTTP link whose text
+  can be extracted without knowing the source, so `fetch_article`/`extract_article`
+  are free functions in `provider.rs` shared by every provider (D-014's heuristic
+  extraction unchanged). The shared `ureq` agent (D-003) moved there too.
+- **What did not change:** every call site keeps the same blocking-on-background-
+  thread pattern and `String` errors; `verify_symbol` in the watchlist lost its
+  `fn`-pointer parameter (it calls the provider directly). Parsing tests moved with
+  their code; the provider-identity is pinned by a `provider().name()` test. Network
+  tests stay `#[ignore]`-marked on `Yahoo` directly.
+- **Alternatives considered:** dependency injection of `Arc<dyn MarketProvider>`
+  through every window's state (rejected — the trait object is stateless and the
+  threading model already passes only plain data into `AppHandle::update`; a global
+  accessor keeps the diff minimal and one place to select a source); a
+  `RUSTYTRADE_PROVIDER` environment variable (deferred — meaningless with a single
+  implementation; the accessor is the only place to add it).
+- **Consequence:** adding a source is one new module implementing `MarketProvider`
+  (parsing + fixtures tests), one line in `provider()`, and no UI change.
+
+## D-016 — Chart rendering: smoothed line, gradient fill, in-flow axis columns
+
+**Date:** chart visual overhaul · **Status:** accepted
+
+The chart canvas (and the watchlist around it) was visually rough: a straight-segment
+polyline, a flat muddy area fill, and axis labels that only appeared one layout pass
+after the data (absent from headless `--snap` stills).
+
+- **Smoothed line:** a Catmull-Rom spline through the closes, emitted as cubic Béziers
+  (`Path::cubic_to`) and stroked with `Shape::stroke_path` (`shapes` example idiom).
+  Control points are clamped to the padded plot, so the Bézier convex hull cannot
+  overshoot the scale. Configurable since D-017's file: `chart_line: smooth` (default)
+  or `straight` (the original polyline), read per chart window at init like the axis
+  side.
+- **Gradient area fill:** `Shape` fills take flat colours only, so the area polygon is
+  sliced into 14 horizontal bands (Sutherland–Hodgman clip, `clip_band`), each filled
+  with a lower alpha — strongest under the curve, transparent at the bottom.
+- **Draw-on transition:** the canvas carries `Transition::draw()`; the memo id carries
+  the range and latest timestamp, so new data remounts the canvas and the line draws
+  itself on (Reduce Motion draws it whole). The Shape is `memo`ized per
+  (symbol, range, data, hover): unrelated rebuilds skip the tessellation.
+- **Axis labels render on the first frame:** the absolute-pixel overlay (which waited
+  for `on_layout`) is replaced by in-flow columns — a 56 pt Y-axis column whose five
+  labels sit in equal `h_frac` slices, and an X strip of five `w_frac` cells under the
+  plot. Gridlines moved to the matching uniform fractions `(i + 0.5) / 5` of the plot
+  height, so lines and labels align exactly without measuring the canvas; the
+  extremes are no longer labelled (the footer keeps Low/High). `plot_size` state and
+  the `on_layout` hook are gone.
+- **Crosshair:** the hovered point gets a halo + dot, and the hovered price replaces
+  the Y label nearest the cursor (a chip in the axis column, Yahoo-style).
+- **Chart header price** is a `rune_kit::RollingText`: digits roll on refresh instead
+  of jumping (odometer example idiom).
+- **Watchlist and quote sheets:** 20 pt outer padding, a 1 pt `border_muted` on the
+  table card, and row presence animations (`Transition::opacity` + timed curves, todo
+  example idiom) on the table's keyed rows.
+- **Alternatives considered:** gradient `Shape` fills (unavailable in Rune), keeping
+  the absolute overlay with a size estimate (fragile), animating only on range switch
+  instead of every data arrival (the chart has no auto-refresh, so every arrival is a
+  user action).
+- **Drag selection (added after the initial overhaul):** pressing the left button on
+  the plot starts a selection (`El::on_drag`, primary button only); while dragging, a
+  translucent band between anchor and pointer and hairlines show the span, and the
+  header readout follows the pointer. Releasing maps the two candle indices onto a new
+  `Range::Window` (Unix-second bounds — day granularity cannot express an intraday
+  selection), stores the previous picker state in `saved_view` and switches to the
+  Custom segment; the state file gains the window (serde handled by `Range`). ESC
+  cancels an in-progress selection, else restores the saved picker state (one-shot —
+  the previous mode is the picker buttons' mode, D-013). A plain click (single candle)
+  applies nothing. `Range::Window`'s Yahoo mapping reuses the `period1/period2` form
+  with granularity from the span.
+
+## D-017 — User configuration: hand-edited `config.yaml`, left price axis by default
+
+**Date:** configurable chart axis · **Status:** accepted
+
+The chart's price axis sits on the left by default and is configurable via
+`$XDG_CONFIG_HOME/rustytrade/config.yaml` (or `$HOME/.config/...`, `RUSTYTRADE_CONFIG`
+override) — `chart_y_axis: left|right`, parsed by the new `src/config.rs`.
+
+- **Config file, not the state file:** `state.yaml` (D-010) is machine-written on a
+  load-modify-write cycle; mixing hand-edited settings into it invites the app to
+  clobber them. The config file is read-only for the app — settings survive without
+  save hooks, and future preferences (refresh interval, default range…) slot in as
+  new `Config` fields with `#[serde(default)]`.
+- **Discoverability:** the app writes a commented-out default template once when no
+  config file exists (`ensure_default_file`, interactive launches only — headless
+  runs never write). `create_new` never clobbers a file that appeared in between,
+  and the template parses to all-defaults, so creating it changes no behaviour.
+- **Fail soft, like the state file:** a missing file means defaults silently; a file
+  that exists but is unreadable or invalid falls back to defaults with the reason on
+  stderr. Unknown keys and unknown enum values are ignored (forward compatibility),
+  so a config written for a newer version never blocks an older binary.
+- **`backend: x11`:** Wayland cannot observe (or set) window positions (the protocol
+  exposes no global coordinates to clients), so the option re-execs the app without
+  `WAYLAND_DISPLAY` before the event loop is built — winit then picks X11/XWayland,
+  where `App::on_placement` reports moves and session persistence covers positions
+  (see D-010). A guard flag (`RUSTYTRADE_BACKEND_FORCED`) keeps the re-exec
+  single-shot; headless runs (any `--` flag) skip it, and a failed re-exec falls
+  back to Wayland with a note on stderr. `#![forbid(unsafe_code)]` rules out
+  scrubbing the current process's environment (unsafe in edition 2024), and Rune
+  exposes no event-loop-builder hook to set winit's forced backend — hence the exec.
+- **Who reads it:** each chart window's init loads the config once
+  (`config::load()`); headless runtime tests construct `ChartState` directly with the
+  default (left) and set `y_axis` explicitly, so tests never read the user's file.
+  The standalone `--chart` debug run reads it too, so `--snap` verification renders
+  the configured side (override with `RUSTYTRADE_CONFIG` per run).
+- **Alternatives considered:** a runtime toggle in the chart's menu (rejected for
+  now — no chart menu exists and the request was a file setting; a toggle would then
+  persist through the same file), reusing the state file (rejected above).
+
+## D-018 — Chart picker state persists in the state file
+
+**Date:** persisted chart ranges · **Status:** accepted
+
+Each chart window's range picker (index plus applied custom window) is saved to the
+state file and restored with the window, so charts reopen on the range they were last
+shown with instead of resetting to 1D.
+
+- **Where:** `SavedChart` gains optional `range_index` and `custom` keys (skipped when
+  unset), so files written by older versions load unchanged and new files stay clean.
+  `Range` (a provider domain type) derives serde directly — its YAML form is
+  `custom: {Custom: {from_days: …, to_days: …}}`, hand-editable.
+- **Who saves what, unchanged (D-010):** the chart app saves its own picker state —
+  `upsert_chart` now takes `window: Option<WindowBox>` (`None` keeps the saved
+  geometry, for range-only changes) plus the picker fields; range changes save
+  immediately (`save_view`, gated on the window's `persist_state` flag so headless
+  and `--chart` debug runs never write), placement changes keep saving through the
+  debounced `chart_poll` with the current picker state. A fresh window (row click,
+  solo chart) resets its entry to 1D; a restored window re-records its saved range.
+- **Restore:** the watchlist's pending chart queue carries the whole `SavedChart`, and
+  `chart::app_for` takes the saved picker state to re-apply at init (custom date
+  fields included, formatted via `time::format_date`).
+- **Alternatives considered:** global "last used range" for every chart (rejected —
+  per-window state matches the per-window placement model and costs one small YAML
+  pair), storing the range in the config file (rejected — it is per-window session
+  state, not a user preference).
