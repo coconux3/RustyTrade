@@ -1,5 +1,7 @@
 # RustyTrade
 
+![RustyTrade](docs/RustyTrade.webp)
+
 A simple, spreadsheet-style market quote viewer for desktop, built with the
 [Rune](https://github.com/anomalyco/rune) GPU-rendered UI framework and live quotes
 from [Yahoo Finance](https://finance.yahoo.com/).
