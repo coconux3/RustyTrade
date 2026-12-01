@@ -2,6 +2,9 @@
 
 ![RustyTrade](docs/RustyTrade.webp)
 
+[![Rust CI](https://github.com/hgomez/RustyTrade/actions/workflows/ci.yml/badge.svg)](https://github.com/hgomez/RustyTrade/actions/workflows/ci.yml)
+[![Plumber Score](https://score.getplumber.io/github.com/hgomez/RustyTrade.svg)](https://score.getplumber.io/github.com/hgomez/RustyTrade)
+
 A simple, spreadsheet-style market quote viewer for desktop, built with the
 [Rune](https://github.com/anomalyco/rune) GPU-rendered UI framework and live quotes
 from [Yahoo Finance](https://finance.yahoo.com/).

@@ -509,3 +509,36 @@ shown with instead of resetting to 1D.
   per-window state matches the per-window placement model and costs one small YAML
   pair), storing the range in the config file (rejected — it is per-window session
   state, not a user preference).
+
+## D-019 — GitHub Actions: CI (build/test/lint, audit) and the Plumber security gate
+
+**Date:** continuous integration · **Status:** accepted
+
+Two workflows (mirroring the hgomez/teddy setup):
+
+- **`ci.yml`** — one job for format, build, tests and clippy
+  (`cargo clippy --all-targets -- -D warnings`, the repo's checklist), one for the
+  RustSec audit (`cargo audit`). Toolchain pinned to 1.100 via preinstalled rustup
+  (no third-party toolchain action downloading from a mutable source);
+  `libxkbcommon-dev`/`libwayland-dev` installed for the build (the documented Linux
+  requirements — winit/xkbcommon dlopen at run time, the headers just keep
+  pkg-config checks happy). The headless runtime tests need no display or GPU
+  (`rune::Runtime` is CPU-rendered); live network tests are `#[ignore]`-marked and
+  never run in CI.
+- **`plumber.yml`** — the CI/CD security scan via the official
+  `getplumber/plumber` action, gated at 90 points and publishing the live score
+  badge (`score-push`); findings land in Code Scanning (SARIF). `.plumber.yaml`
+  overlays the shipped baseline with an explicit allowlist of exactly the two
+  third-party actions used (Swatinem/rust-cache, getplumber/plumber) — anything
+  else outside `actions/*` fails the gate.
+
+- **Pinning:** every third-party action is pinned by commit SHA (AGENTS.md rule);
+  `actions/checkout` and `actions/upload-*` count as official (`trustGithubOfficialActions`).
+- **Permissions:** least-privilege per workflow (`contents: read`), with
+  `security-events: write` and `id-token: write` only on the plumber job.
+- **Alternatives considered:** third-party Rust actions (dtolnay/rust-toolchain —
+  rejected, mutable-source toolchain download); running the audit inline in the
+  build job (rejected — an advisory failure should not mask test results, and the
+  install is slow enough to warrant a parallel job).
+- **Release workflow** (tag → binaries/deb, as on teddy) deliberately deferred: it
+  needs the packaging script and cross-build story settled first.
