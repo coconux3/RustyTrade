@@ -910,6 +910,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         col()
             .w_full()
             .h_full()
+            .fill(k.c.page) // root fill: Rune's window clear color comes from here
             .pt(20.0 + top)
             .pr(20.0 + right)
             .pb(20.0 + bottom)

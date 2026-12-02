@@ -384,6 +384,7 @@ pub fn window_view(s: &NewsState, cx: &mut Cx<NewsState>) -> El {
     col()
         .w_full()
         .h_full()
+        .fill(k.c.page) // root fill: Rune's window clear color comes from here
         .pt(16.0 + top)
         .pr(16.0 + right)
         .pb(16.0 + bottom)

@@ -533,7 +533,14 @@ Two workflows (mirroring the hgomez/teddy setup):
   else outside `actions/*` fails the gate.
 
 - **Pinning:** every third-party action is pinned by commit SHA (AGENTS.md rule);
-  `actions/checkout` and `actions/upload-*` count as official (`trustGithubOfficialActions`).
+  `actions/checkout` and `actions/upload-*` count as official
+  (`trustGithubOfficialActions`).
+- **Branch protection is part of the gate:** with an unprotected default branch,
+  plumber reports a HIGH attack path (anyone with write access reaching code
+  execution and the OIDC token) and scores 85 — below the 90-point gate. `main` is
+  therefore protected: the three job names are required status checks, force pushes
+  and deletions are blocked, and admins may bypass (solo project — direct pushes
+  stay possible). With that, the score is 100 (grade A).
 - **Permissions:** least-privilege per workflow (`contents: read`), with
   `security-events: write` and `id-token: write` only on the plumber job.
 - **Alternatives considered:** third-party Rust actions (dtolnay/rust-toolchain —
