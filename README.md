@@ -116,6 +116,11 @@ chart_line: smooth
   libwayland-dev`). A Vulkan driver (e.g. `mesa-vulkan-drivers`) for GPU rendering;
   headless `--snap` runs need neither a display nor XKB.
 
+## Build and release
+
+See [BUILD.md](BUILD.md) for build prerequisites, the release checklist and the
+GitHub release process.
+
 ## Build and run
 
 ```sh

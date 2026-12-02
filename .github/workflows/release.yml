@@ -1,0 +1,136 @@
+name: Release
+
+# Builds release binaries for all six supported targets and publishes them on
+# the GitHub Release matching the pushed `vX.Y.Z` tag. Each target builds on a
+# native runner when one is available (Linux x86_64/aarch64, Windows x86_64/
+# aarch64, macOS aarch64); macOS x86_64 is cross-compiled from a macOS arm64
+# host, which the Apple toolchain supports out of the box. There is no
+# Linux->Windows/macOS cross-compilation (wgpu's native toolchains make that
+# fragile); everything else uses the same pinned-action / least-privilege
+# conventions as ci.yml.
+
+on:
+  push:
+    tags: ["v*"]
+
+env:
+  CARGO_TERM_COLOR: always
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Native runners.
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+          - os: macos-latest # arm64 host
+            target: aarch64-apple-darwin
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+          - os: windows-11-arm # free arm64 runner for public repositories
+            target: aarch64-pc-windows-msvc
+          # Cross-compile from the macOS arm64 host.
+          - os: macos-latest
+            target: x86_64-apple-darwin
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (node24)
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust toolchain
+        # Same pinned toolchain as ci.yml; rustup is preinstalled on
+        # GitHub-hosted runners. `target add` is a no-op when the host triple
+        # already matches (native builds).
+        run: |
+          rustup toolchain install 1.100 --profile minimal
+          rustup default 1.100
+          rustup target add ${{ matrix.target }}
+
+      - name: Install Linux dev libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libxkbcommon-dev libwayland-dev
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Build
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Package (tar.gz)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          out="rustytrade-${tag}-${{ matrix.target }}"
+          cp "target/${{ matrix.target }}/release/rustytrade" "${out}"
+          tar -czf "${out}.tar.gz" "${out}"
+          mkdir dist
+          mv "${out}" "${out}.tar.gz" dist/
+
+      - name: Package (zip)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $out = "rustytrade-$tag-${{ matrix.target }}"
+          Copy-Item "target/${{ matrix.target }}/release/rustytrade.exe" "$out.exe"
+          Compress-Archive -Path "$out.exe" -DestinationPath "$out.zip"
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Move-Item "$out.exe","$out.zip" dist/
+
+      - name: Checksums
+        shell: bash
+        run: |
+          cd dist
+          for f in *; do
+            case "$f" in *.sha256) ;; *) sha256sum "$f" > "$f.sha256" ;; esac
+          done
+          cat *.sha256
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2 (node24)
+        with:
+          name: rustytrade-${{ matrix.target }}
+          path: dist/
+          retention-days: 7
+
+  release:
+    name: Publish release
+    runs-on: ubuntu-24.04
+    needs: [build]
+    permissions:
+      contents: write # create the release and upload assets
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (node24)
+        with:
+          persist-credentials: false
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2 (node24)
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Publish to the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 ||
+            gh release create "$tag" --repo "$GITHUB_REPOSITORY" \
+              --title "RustyTrade $tag" --generate-notes
+          gh release upload "$tag" dist/* --repo "$GITHUB_REPOSITORY" --clobber
