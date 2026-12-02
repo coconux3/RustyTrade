@@ -27,6 +27,13 @@ from [Yahoo Finance](https://finance.yahoo.com/).
   the config file restores straight segments). Ranges: `1D`, `5D`, `1M`, `6M`, `YTD`,
   `1Y`, `5Y`, or a custom
   period (`YYYY-MM-DD` from/to, granularity chosen from the span).
+- **Price-action analyses**: an *Analysis* pull-down menu on each chart window, with one
+  checkbox item per overlay — support/resistance levels (green below the price, red
+  above, from clustered swing pivots), a regression trend channel, and candlestick
+  patterns (hammer, shooting star, bullish/bearish engulfing) marked on the plot with
+  the latest ones listed and dated in a footer strip. Toggling an item applies it
+  immediately without closing the menu. When levels or the channel are on, the price
+  scale widens to the wick extremes so they always fit the plot.
 - **Standalone chart runs** (debugging/snapshots): `cargo run -- --chart MSFT --snap
   chart.png` opens just that chart window.
 - **Crosshair inspection** (Yahoo/Google-Finance style): move the pointer over the plot
@@ -43,7 +50,9 @@ from [Yahoo Finance](https://finance.yahoo.com/).
 - **Add and remove symbols**: type a ticker (e.g. `AAPL`, `^FCHI`, `BTC-EUR`) and press
   *Add* or Enter — the symbol is checked against Yahoo first, so a bogus code (e.g.
   `SGO`) is never added: you get a "did you mean" list instead (search by label works
-  too — type "microsoft" and pick `MSFT`). Right-click a row and choose *Remove*.
+  too — type "microsoft" and pick `MSFT`). Each row starts with chart and newspaper
+  glyphs that open the symbol's chart and news windows; right-click a row and choose
+  *Remove*.
 - **Menu bar**: a File menu with *New chart…* (plot any symbol without adding it to the
   watchlist), *New quote sheet*, *Open descriptor…*, and *Quit*; a View menu with
   *Refresh now* (Rune's native menu bar is macOS-only, so the bar is drawn in-app).
@@ -67,9 +76,10 @@ from [Yahoo Finance](https://finance.yahoo.com/).
   (XDG portal file chooser) or start an untitled one with *File → New quote sheet*;
   each sheet is its own window with the same sortable table and 30 s refresh as the
   watchlist, plus *File → Save descriptor* (`Ctrl+S`), *Save as…* (`Ctrl+Shift+S`)
-  and *Close window* (`Ctrl+W`). Clicking a row opens the symbol's chart; right-click
-  removes the symbol (marking the sheet unsaved). Open sheets are saved to the session
-  state and reopen at launch.
+  and *Close window* (`Ctrl+W`). Each row starts with chart and newspaper glyphs that
+  open the symbol's chart and news windows; clicking a row opens the symbol's chart;
+  right-click removes the symbol (marking the sheet unsaved). Open sheets are saved
+  to the session state and reopen at launch.
 - **Persistent session state**: the watchlist, the watchlist window's position and the
   open chart windows (with their positions) are saved automatically to a YAML state
   file and restored at launch. The file lives at
@@ -173,6 +183,7 @@ cargo fmt --check
 | `src/quotes.rs` | Yahoo Finance fetch (quotes + candle series) and parsing, unit tests |
 | `src/sheet.rs` | The `rune_kit::Table` spreadsheet view |
 | `src/chart.rs` | The chart screen (canvas line chart, range picker, custom period) |
+| `src/analysis.rs` | Price-action analysis: swing pivots, support/resistance levels, regression channel, candlestick patterns (pure functions, unit tested) |
 | `src/time.rs` | UTC date helpers (epoch ↔ `YYYY-MM-DD`, no date crate) |
 | `docs/DECISIONS.md` | Architecture decision records |
 | `AGENTS.md` | Conventions for coding agents working on this repo |

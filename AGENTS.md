@@ -62,21 +62,31 @@ cargo run -- --snap target/rustytrade.png --tree   # headless render + element d
 - `src/config.rs` — user-editable YAML config file (`config.yaml`: chart axis side);
   defaults on missing/invalid input, unit tests over explicit paths.
 - `src/provider.rs` — the `MarketProvider` trait (the seam between the UI and the
-  data source), domain types (`Quote`, `Candle`, `Range`, `NewsItem`, `SymbolMatch`),
+  data source), domain types (`Quote`, `Candle` with OHLC, `Range`, `NewsItem`,
+  `SymbolMatch`),
   the `provider()` accessor, and the source-agnostic article reader
   (`fetch_article`/`extract_article`) with unit tests.
 - `src/yahoo.rs` — the Yahoo Finance implementation of `MarketProvider` (quotes +
   candle series via `v8/finance/chart`, symbol search and news via `v1/finance/search`)
   and parsing; fixtures-based unit tests.
-- `src/sheet.rs` — the `rune_kit::Table` view; runtime render tests.
+- `src/sheet.rs` — the `rune_kit::Table` view shared by the watchlist and quote sheets:
+  cells and the row-leading chart/news action glyphs.
 - `src/descriptor.rs` — YAML quote-sheet descriptor files (name + symbols); load/save
   with unit tests.
 - `src/persist.rs` — YAML state file (watchlist + window geometries + open windows,
   with each chart's saved range picker state); save/load with explicit-path internals
   covered by unit tests.
-- `src/quote.rs` — quote-sheet windows backed by descriptor files (menu, table, save).
-- `src/news.rs` — per-symbol news windows with an in-app article reader.
-- `src/chart.rs` — the chart window app, one per symbol (`--chart SYMBOL` runs it standalone).
+- `src/quote.rs` — quote-sheet windows backed by descriptor files (menu, table with
+  row-leading action glyphs, save).
+- `src/news.rs` — the shared `NEWS_ICON` newspaper glyph and per-symbol news windows
+  with an in-app article reader.
+- `src/chart.rs` — the `CHART_ICON` line-chart glyph and the chart window app, one per
+  symbol (`--chart SYMBOL` runs it standalone), with the independently toggleable
+  price-action overlays (supports/resistances, trend channel, candlestick patterns,
+  D-020).
+- `src/analysis.rs` — pure price-action analysis over a candle series: swing pivots,
+  support/resistance level clustering, linear-regression channel and Japanese
+  candlestick pattern detection, with unit tests.
 - `src/time.rs` — UTC date helpers with round-trip tests.
 - `docs/DECISIONS.md` — architecture decision records.
 

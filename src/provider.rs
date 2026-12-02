@@ -52,10 +52,17 @@ impl Range {
     }
 }
 
-/// One sampled close price of a series.
+/// One OHLC sample of a series. The close drives the line chart; the open,
+/// high and low feed the price-action analysis (candlestick patterns, the
+/// support/resistance and channel overlay). Yahoo omits or nulls some fields
+/// on thin series; the parser then mirrors the close into the missing ones,
+/// which degrades patterns to "no pattern" without skewing the close scale.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Candle {
     pub time: i64,
+    pub open: f64,
+    pub high: f64,
+    pub low: f64,
     pub close: f64,
 }
 

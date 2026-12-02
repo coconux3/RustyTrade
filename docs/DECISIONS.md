@@ -330,9 +330,13 @@ endpoint (`v1/finance/search?q={symbol}&newsCount=10`, same unauthenticated fami
 the chart endpoint, D-002). Entries missing a title or link are dropped; a missing
 publisher or timestamp degrades to an empty field (stderr note), never an error.
 
-- **Entry points:** the watchlist row context menu (*News for {symbol}*) and a *News*
-  button in every chart window header. One window per symbol, key `news-{symbol}`;
-  a repeated open is a no-op.
+- **Entry points:** the watchlist row context menu (*News for {symbol}*), a *News*
+  button in every chart window header, and the newspaper glyph leading each watchlist
+  and quote-sheet row (with a line-chart glyph beside it that opens the symbol's
+  chart). The glyphs are custom `Icon`s — no news or chart-line glyph exists in the
+  Rune icon catalogs — defined as `NEWS_ICON` in `src/news.rs` and `CHART_ICON` in
+  `src/chart.rs`, stroke-only SVG in the house icon style. One window per symbol, key
+  `news-{symbol}`; a repeated open is a no-op.
 - **Lifecycle:** `src/news.rs` follows the chart-window pattern (D-009/D-010):
   background fetch landing through `AppHandle::update`, a generation counter dropping
   stale answers, debounced placement saves, and `on_close`/`on_quit` bookkeeping in
@@ -549,3 +553,35 @@ Two workflows (mirroring the hgomez/teddy setup):
   install is slow enough to warrant a parallel job).
 - **Release workflow** (tag → binaries/deb, as on teddy) deliberately deferred: it
   needs the packaging script and cross-build story settled first.
+
+## D-020 — Chart price-action analysis: pure `analysis` module + per-analysis toggles
+
+**Decision:** chart windows offer independently toggleable price-action
+overlays through an *Analysis* pull-down menu (kit `Menu` with one checkbox
+item per overlay — items stay open when picked, so several can be toggled in
+one pass; all off by default):
+horizontal support/resistance levels, a linear-regression trend channel (mid
+line + rails at the extreme residuals), and a dot on each detected Japanese
+candlestick pattern (hammer, shooting star, bullish/bearish engulfing), with
+the most recent patterns listed in a footer strip. All heuristics live in a
+new pure module, `src/analysis.rs` (swing pivots, pivot-price clustering,
+regression fit, pattern scan), unit tested in isolation; `chart.rs` only maps
+results onto the plot's view box.
+
+- **OHLC, not closes only:** `provider::Candle` now carries `open/high/low`
+  (Yahoo's chart endpoint serves them alongside `close`). Rows missing a close
+  are still dropped; a missing/null `open`/`high`/`low` mirrors the close, so
+  thin series degrade to dojis (no pattern) instead of skewing the scale.
+- **Scale:** when levels or the channel are enabled, the plot's price scale
+  widens to the wick extremes (they can sit outside the close range); the
+  plain view keeps the close-only scale. Pattern markers sit on closes and
+  need no widening.
+- **Heuristic thresholds:** fractal pivots with a 5-candle lookback on each
+  side; level clusters within 2 % of the cluster mean and at least two
+  touches; wick/body comparisons with a `1e-9` epsilon (floating-point wick
+  lengths on real series are never exactly equal). These are starting values,
+  deliberately not configurable until there is a reason (see D-017's bar for
+  config entries).
+- **Ephemeral toggles:** the menu items are window state only — not persisted
+  to the state file (D-010/D-018 persist picker state because it changes what
+  data is fetched; the overlays are a pure view of the same series).
