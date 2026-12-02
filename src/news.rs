@@ -13,7 +13,9 @@ use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use rune::tok::type_;
-use rune::{App, AppHandle, AppSpec, Cx, El, Tx, WindowGeometry, WindowPlacement, col, row, text};
+use rune::{
+    App, AppHandle, AppSpec, Cx, El, Icon, Tx, WindowGeometry, WindowPlacement, col, row, text,
+};
 use rune_kit::{Button, Kit};
 
 use crate::persist;
@@ -29,6 +31,16 @@ const PLACEMENT_DEBOUNCE: Duration = Duration::from_millis(500);
 /// Symbols whose news window is currently open (process-wide, all apps). Guards the
 /// state-file upsert at open time: an already-open window manages its own entry.
 static OPEN_NEWS: std::sync::Mutex<Option<HashSet<String>>> = std::sync::Mutex::new(None);
+
+/// The newspaper glyph shown at the start of each quote-sheet row; pressing it opens
+/// the symbol's news window (stroke-only SVG in the house icon style, like Rune's
+/// `themes/opencode` catalog: no `fill` — a stroked path doesn't fill — and
+/// `currentColor` strokes).
+pub static NEWS_ICON: Icon = Icon {
+    name: "news",
+    view: 24.0,
+    body: r#"<path d="M4 22h16a2 2 0 0 0 2-2V4a2 2 0 0 0-2-2H8a2 2 0 0 0-2 2v16a2 2 0 0 1-2 2Zm0 0a2 2 0 0 1-2-2v-9c0-1.1.9-2 2-2h2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/><path d="M18 14h-8M15 18h-5M10 6h8v4h-8V6Z" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
 
 /// Runs `f` over the registry of open news-window symbols.
 fn with_open<R>(f: impl FnOnce(&mut HashSet<String>) -> R) -> R {

@@ -784,6 +784,7 @@ fn sheet_table(s: &QuoteState, k: &Kit) -> El {
         |s: &QuoteState, i| std::borrow::Cow::Borrowed(s.rows[i].symbol.as_str()),
     )
     .name("Quote sheet")
+    .column(TableColumn::new("actions", "").width(56.0).min(48.0))
     .column(
         TableColumn::new("symbol", "Symbol")
             .width(100.0)
@@ -835,7 +836,18 @@ fn sheet_table(s: &QuoteState, k: &Kit) -> El {
             .min(80.0)
             .sortable(),
     )
-    .cell(move |s: &QuoteState, i, col| crate::sheet::cell(&s.rows[i], col, &cell_k))
+    .cell(move |s: &QuoteState, i, col| {
+        if col == "actions" {
+            let symbol = s.rows[i].symbol.clone();
+            crate::sheet::actions_cell::<QuoteState>(
+                &s.rows[i].symbol,
+                &cell_k,
+                move |_: &mut QuoteState| open_solo_chart(symbol.clone()),
+            )
+        } else {
+            crate::sheet::cell(&s.rows[i], col, &cell_k)
+        }
+    })
     .row(|s: &QuoteState, i, el| {
         let symbol = s.rows[i].symbol.clone();
         let chart_symbol = symbol.clone();
@@ -957,6 +969,28 @@ mod tests {
         assert!(texts.iter().any(|t| t == "Crypto"), "title: {texts:?}");
         assert!(texts.iter().any(|t| t == "BTC-EUR"), "row: {texts:?}");
         assert!(texts.iter().any(|t| t == "File"), "menu bar: {texts:?}");
+    }
+
+    #[test]
+    fn every_row_leads_with_chart_and_news_icons() {
+        let mut rt = Runtime::new(
+            QuoteState::new(None, None, descriptor("T", &["BTC-EUR"])),
+            window_view,
+            (960.0, 620.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        let icons: Vec<_> = rt
+            .elements()
+            .into_iter()
+            .filter(|e| e.role == "icon")
+            .collect();
+        for key in ["chart-BTC-EUR", "news-BTC-EUR"] {
+            assert!(
+                icons.iter().any(|e| e.key.as_deref() == Some(key)),
+                "row {key} icon: {icons:?}"
+            );
+        }
     }
 
     #[test]

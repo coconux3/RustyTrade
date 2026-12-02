@@ -160,6 +160,9 @@ struct Indicators {
 
 #[derive(Debug, Deserialize)]
 struct QuoteSeries {
+    open: Option<Vec<Option<f64>>>,
+    high: Option<Vec<Option<f64>>>,
+    low: Option<Vec<Option<f64>>>,
     close: Option<Vec<Option<f64>>>,
 }
 
@@ -253,7 +256,9 @@ fn fetch_chart_payload(symbol: &str, range: &Range) -> Result<ChartResponse, Str
         .map_err(|e| format!("invalid response for {symbol}: {e}"))
 }
 
-/// Parses a decoded chart payload into a close-price series (points without a close are dropped).
+/// Parses a decoded chart payload into an OHLC series (points without a close are
+/// dropped; a missing open/high/low mirrors the close so the close scale stays exact
+/// and patterns simply see a doji).
 fn parse_candles(data: &ChartResponse, requested: &str) -> Result<Vec<Candle>, String> {
     if let Some(error) = &data.chart.error {
         return Err(format!(
@@ -276,11 +281,30 @@ fn parse_candles(data: &ChartResponse, requested: &str) -> Result<Vec<Candle>, S
         .and_then(|i| i.quote.first())
         .and_then(|q| q.close.as_ref())
         .ok_or_else(|| format!("no price series for {requested}"))?;
+    let quote_series = result.indicators.as_ref().and_then(|i| i.quote.first());
+    let opens = quote_series.and_then(|q| q.open.as_ref());
+    let highs = quote_series.and_then(|q| q.high.as_ref());
+    let lows = quote_series.and_then(|q| q.low.as_ref());
+    let field = |series: Option<&Vec<Option<f64>>>, index: usize| {
+        series.and_then(|s| s.get(index)).and_then(|v| *v)
+    };
 
     let candles: Vec<Candle> = timestamps
         .iter()
-        .zip(closes)
-        .filter_map(|(&time, &close)| close.map(|close| Candle { time, close }))
+        .enumerate()
+        .filter_map(|(index, &time)| {
+            let close = closes.get(index).and_then(|v| *v)?;
+            let open = field(opens, index).unwrap_or(close);
+            let high = field(highs, index).unwrap_or(close);
+            let low = field(lows, index).unwrap_or(close);
+            Some(Candle {
+                time,
+                open,
+                high,
+                low,
+                close,
+            })
+        })
         .collect();
     if candles.is_empty() {
         return Err(format!("empty series for {requested}"));
@@ -496,14 +520,71 @@ mod tests {
             vec![
                 Candle {
                     time: 100,
+                    open: 100.0,
+                    high: 100.0,
+                    low: 100.0,
                     close: 100.0
                 },
                 Candle {
                     time: 300,
+                    open: 102.5,
+                    high: 102.5,
+                    low: 102.5,
                     close: 102.5
                 },
                 Candle {
                     time: 400,
+                    open: 101.0,
+                    high: 101.0,
+                    low: 101.0,
+                    close: 101.0
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn parses_an_ohlc_series_mirroring_missing_fields() {
+        let json = r#"{
+            "chart": {
+                "result": [{
+                    "meta": { "symbol": "AAPL" },
+                    "timestamp": [100, 200, 300],
+                    "indicators": { "quote": [{
+                        "open": [99.0, null, 102.0],
+                        "high": [101.0, 103.0, null],
+                        "low": [98.0, 100.0, null],
+                        "close": [100.0, 102.5, 101.0]
+                    }] }
+                }],
+                "error": null
+            }
+        }"#;
+        let data: ChartResponse = serde_json::from_str(json).expect("fixture");
+        let candles = parse_candles(&data, "AAPL").expect("series");
+        assert_eq!(
+            candles,
+            vec![
+                Candle {
+                    time: 100,
+                    open: 99.0,
+                    high: 101.0,
+                    low: 98.0,
+                    close: 100.0
+                },
+                // Null open mirrors the close (a doji for the pattern reader).
+                Candle {
+                    time: 200,
+                    open: 102.5,
+                    high: 103.0,
+                    low: 100.0,
+                    close: 102.5
+                },
+                Candle {
+                    time: 300,
+                    open: 102.0,
+                    high: 101.0,
+                    low: 101.0,
                     close: 101.0
                 },
             ]

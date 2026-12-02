@@ -10,12 +10,15 @@ use std::time::{Duration, Instant};
 
 use rune::tok::type_;
 use rune::{
-    App, AppHandle, AppSpec, Color, Cx, Drag, El, Key, KeyEvent, LineCap, Path, Phase,
+    App, AppHandle, AppSpec, Color, Cx, Drag, El, Icon, Key, KeyEvent, LineCap, Path, Phase,
     PointerButton, Shape, TextEdit, Transition, Tx, WindowGeometry, WindowPlacement, canvas, col,
     el, memo, row, text, text_input,
 };
-use rune_kit::{Button, Kit, RollingText, SegmentedControl};
+use rune_kit::{
+    Button, ButtonVariant, Kit, Menu, MenuItem, Placement, RollingText, SegmentedControl, root,
+};
 
+use crate::analysis;
 use crate::config::{ChartLine, YAxisSide};
 use crate::persist;
 use crate::provider::{self, Range};
@@ -27,6 +30,42 @@ use crate::time;
 pub struct DragSelect {
     pub anchor: usize,
     pub current: usize,
+}
+
+/// The line-chart glyph shown at the start of each watchlist and quote-sheet row;
+/// pressing it opens the symbol's chart window (stroke-only SVG in the house icon
+/// style, like `NEWS_ICON`).
+pub static CHART_ICON: Icon = Icon {
+    name: "chart-line",
+    view: 24.0,
+    body: r#"<path d="M3 3v16a2 2 0 0 0 2 2h16" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/><path d="m7 13 3-3 4 4 5-6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+/// Which price-action analyses a chart overlays. Each one toggles
+/// independently; new analyses join as fields and gate their own UI, overlay
+/// data and scale widening.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct AnalysisToggles {
+    /// Horizontal support/resistance levels (clustered swing pivots).
+    pub levels: bool,
+    /// The linear-regression trend channel (mid line + rails).
+    pub channel: bool,
+    /// Candlestick pattern markers and the footer list.
+    pub patterns: bool,
+}
+
+impl AnalysisToggles {
+    /// Whether any analysis is active (the overlay is built at all).
+    pub fn any(self) -> bool {
+        self.levels || self.channel || self.patterns
+    }
+
+    /// Whether the plot's scale must widen to the wick extremes (levels and
+    /// channel rails can sit outside the close range; pattern markers sit on
+    /// closes and need no widening).
+    pub fn widens_scale(self) -> bool {
+        self.levels || self.channel
+    }
 }
 
 /// Placement updates coalesce for this long before hitting the state file.
@@ -84,6 +123,10 @@ pub struct ChartState {
     pub y_axis: YAxisSide,
     /// How the close-price line is drawn (from the config file).
     pub chart_line: ChartLine,
+    /// Which price-action analyses are overlaid (all off: plain close line).
+    pub analysis: AnalysisToggles,
+    /// Whether the analysis pull-down menu is open.
+    pub analysis_menu_open: bool,
     /// Drag selection in progress (`None` when the pointer is up).
     pub drag: Option<DragSelect>,
     /// The picker state saved when a drag selection applied; ESC restores it.
@@ -120,6 +163,8 @@ impl ChartState {
             hover: None,
             y_axis: YAxisSide::default(),
             chart_line: ChartLine::default(),
+            analysis: AnalysisToggles::default(),
+            analysis_menu_open: false,
             drag: None,
             saved_view: None,
             persist_state: false,
@@ -424,7 +469,7 @@ struct AxisLegend {
     x: Vec<usize>,
 }
 
-fn axis_legend(candles: &[provider::Candle]) -> AxisLegend {
+fn axis_legend(candles: &[provider::Candle], scale: (f64, f64, f64)) -> AxisLegend {
     let closes: Vec<f64> = candles.iter().map(|c| c.close).collect();
     if closes.len() < 2 {
         return AxisLegend {
@@ -432,7 +477,7 @@ fn axis_legend(candles: &[provider::Candle]) -> AxisLegend {
             x: Vec::new(),
         };
     }
-    let (_, max, span) = bounds(&closes);
+    let (_, max, span) = scale;
     let y = (0..GRID_LINES)
         .map(|i| {
             let top = (i as f32 + 0.5) / GRID_LINES as f32;
@@ -451,11 +496,18 @@ fn axis_legend(candles: &[provider::Candle]) -> AxisLegend {
 }
 
 /// Maps close prices onto the padded plot rectangle (y grows downwards).
-fn series_points(closes: &[f64], w: f32, h: f32, pad: f32) -> Vec<[f32; 2]> {
+/// `scale` is the `(min, max, span)` the plot is drawn against (see [`plot_scale`]).
+fn series_points(
+    closes: &[f64],
+    scale: (f64, f64, f64),
+    w: f32,
+    h: f32,
+    pad: f32,
+) -> Vec<[f32; 2]> {
     if closes.is_empty() {
         return Vec::new();
     }
-    let (_, max, span) = bounds(closes);
+    let (_, max, span) = scale;
     let usable_w = w - 2.0 * pad;
     let usable_h = h - 2.0 * pad;
     let n = closes.len();
@@ -472,6 +524,16 @@ fn series_points(closes: &[f64], w: f32, h: f32, pad: f32) -> Vec<[f32; 2]> {
             [x, y]
         })
         .collect()
+}
+
+/// The plot's price scale: the closes' bounds, widened to the wicks when the
+/// analysis overlay is on (levels and channel rails can sit outside the close
+/// range, and must not fall off the plot).
+fn plot_scale(closes: &[f64], candles: &[provider::Candle]) -> (f64, f64, f64) {
+    let (min, max, _) = bounds(closes);
+    let min = candles.iter().map(|c| c.low).fold(min, f64::min);
+    let max = candles.iter().map(|c| c.high).fold(max, f64::max);
+    (min, max, (max - min).max(f64::EPSILON))
 }
 
 /// `(min, max, span)` of a close series; `span` floored so flat series stay renderable.
@@ -536,6 +598,45 @@ fn clip_band(polygon: &[[f32; 2]], y0: f32, y1: f32) -> Vec<[f32; 2]> {
     if banded.len() < 3 { Vec::new() } else { banded }
 }
 
+/// Analysis overlay for one chart: supports/resistances, the regression
+/// channel and the detected candlestick patterns, all computed from state in
+/// `chart_body` and moved into the canvas memo.
+struct AnalysisOverlay {
+    levels: Vec<analysis::Level>,
+    channel: Option<analysis::Channel>,
+    patterns: Vec<analysis::Pattern>,
+}
+
+fn build_overlay(candles: &[provider::Candle], toggles: AnalysisToggles) -> AnalysisOverlay {
+    // Only the enabled analyses are computed; the draw paths render whatever
+    // the overlay carries.
+    AnalysisOverlay {
+        levels: if toggles.levels {
+            analysis::levels(candles)
+        } else {
+            Vec::new()
+        },
+        channel: if toggles.channel {
+            analysis::channel(&candles.iter().map(|c| c.close).collect::<Vec<_>>())
+        } else {
+            None
+        },
+        patterns: if toggles.patterns {
+            analysis::patterns(candles)
+        } else {
+            Vec::new()
+        },
+    }
+}
+
+/// Palette for the overlay, sampled from the theme once per rebuild.
+#[derive(Debug, Clone, Copy)]
+struct OverlayColors {
+    support: Color,
+    resistance: Color,
+    channel: Color,
+}
+
 /// The area under the curve as a vertical fade. `Shape` fills take flat colours
 /// only, so the polygon is sliced into horizontal bands, each filled with a
 /// lower alpha: strongest just under the curve, transparent at the bottom.
@@ -562,8 +663,10 @@ fn area_fill(mut shape: Shape, points: &[[f32; 2]], line: Color) -> Shape {
     shape
 }
 
-/// The chart Shape: selection band, gridlines, gradient area fill, smoothed
+/// The chart Shape: selection band, gridlines, analysis overlay (supports /
+/// resistances, trend channel, pattern markers), gradient area fill, smoothed
 /// line, and the crosshair (hairlines, halo and dot) for `hover`.
+#[allow(clippy::too_many_arguments)]
 fn chart_shape(
     closes: &[f64],
     line: Color,
@@ -571,8 +674,11 @@ fn chart_shape(
     hover: Option<usize>,
     smoothing: ChartLine,
     drag: Option<(usize, usize)>,
+    overlay: Option<&AnalysisOverlay>,
+    overlay_colors: OverlayColors,
+    scale: (f64, f64, f64),
 ) -> Shape {
-    let points = series_points(closes, PLOT_W, PLOT_H, PLOT_PAD);
+    let points = series_points(closes, scale, PLOT_W, PLOT_H, PLOT_PAD);
     let mut shape = Shape::new();
     // The drag selection's band and edge hairlines, under everything else.
     if let Some((lo, hi)) = drag
@@ -618,6 +724,7 @@ fn chart_shape(
             );
         }
         shape = area_fill(shape, &points, line);
+        shape = draw_overlay(shape, overlay, overlay_colors, &points, scale);
         shape = match smoothing {
             ChartLine::Smooth => {
                 shape.stroke_path(&smooth_path(&points), 2.0, LineCap::Round, line)
@@ -649,6 +756,84 @@ fn chart_shape(
             .line([x - 2.5, y], [x + 2.5, y], 5.0, LineCap::Round, line);
     }
     shape.view_box(PLOT_W, PLOT_H)
+}
+
+/// Draws the price-action overlay: horizontal support/resistance lines, the
+/// regression channel's rails and mid line, and a dot on every pattern candle
+/// (green for bullish, red for bearish). Under the price line, so the series
+/// stays readable.
+fn draw_overlay(
+    mut shape: Shape,
+    overlay: Option<&AnalysisOverlay>,
+    colors: OverlayColors,
+    points: &[[f32; 2]],
+    scale: (f64, f64, f64),
+) -> Shape {
+    let Some(overlay) = overlay else {
+        return shape;
+    };
+    let (_, max, span) = scale;
+    let to_y = |price: f64| {
+        (PLOT_PAD + ((max - price) / span) as f32 * (PLOT_H - 2.0 * PLOT_PAD))
+            .clamp(PLOT_PAD, PLOT_H - PLOT_PAD)
+    };
+    // Supports/resistances: one thin line per level, across the whole plot.
+    for level in &overlay.levels {
+        let base = match level.kind {
+            analysis::LevelKind::Support => colors.support,
+            analysis::LevelKind::Resistance => colors.resistance,
+        };
+        let y = to_y(level.price);
+        shape = shape.line(
+            [PLOT_PAD, y],
+            [PLOT_W - PLOT_PAD, y],
+            1.0,
+            LineCap::Butt,
+            Color { a: 0.5, ..base },
+        );
+    }
+    // Regression channel: rails and mid line, spanning the data range.
+    if points.len() > 1
+        && let Some(channel) = overlay.channel
+    {
+        let (x0, x1) = (points[0][0], points[points.len() - 1][0]);
+        let span_x = (points.len() - 1) as f64;
+        let to_x = |index: f64| x0 + (x1 - x0) * (index / span_x) as f32;
+        let rail = |shape: Shape, f: &dyn Fn(f64) -> f64, alpha: f32, width: f32| {
+            shape.line(
+                [to_x(0.0), to_y(f(0.0))],
+                [to_x(span_x), to_y(f(span_x))],
+                width,
+                LineCap::Butt,
+                Color {
+                    a: alpha,
+                    ..colors.channel
+                },
+            )
+        };
+        shape = rail(shape, &|x| channel.upper(x), 0.3, 1.0);
+        shape = rail(shape, &|x| channel.lower(x), 0.3, 1.0);
+        shape = rail(shape, &|x| channel.mid(x), 0.6, 1.5);
+    }
+    // Pattern markers: a dot on each pattern candle.
+    for pattern in &overlay.patterns {
+        let Some(&[x, y]) = points.get(pattern.index) else {
+            continue;
+        };
+        let base = if pattern.kind.is_bullish() {
+            colors.support
+        } else {
+            colors.resistance
+        };
+        shape = shape.line(
+            [x - 3.0, y],
+            [x + 3.0, y],
+            6.0,
+            LineCap::Round,
+            Color { a: 0.9, ..base },
+        );
+    }
+    shape
 }
 
 fn chart_line_color(closes: &[f64], k: &Kit) -> Color {
@@ -770,6 +955,12 @@ fn chart_body(s: &ChartState, k: &Kit, dark: bool) -> El {
         })
         .build(k);
 
+    // Price-action analyses, one checkbox item per overlay in a pull-down
+    // menu, so the list can grow with new analyses without crowding the
+    // header. With none active the plot is the plain close line.
+    let mut layer = Vec::new();
+    let analysis_menu = analysis_menu(s, k, &mut layer);
+
     let closes: Vec<f64> = s.candles.iter().map(|c| c.close).collect();
     let mut body = col()
         .w_full()
@@ -777,7 +968,7 @@ fn chart_body(s: &ChartState, k: &Kit, dark: bool) -> El {
         .gap(10.0)
         .fill(k.c.page)
         .child(header)
-        .child(row().w_full().child(picker))
+        .child(row().w_full().gap(8.0).child(picker).child(analysis_menu))
         .child(chart_custom_row(s, k));
 
     let label_ink = k.c.text_muted;
@@ -787,8 +978,38 @@ fn chart_body(s: &ChartState, k: &Kit, dark: bool) -> El {
     };
     let plotted = !s.candles.is_empty();
     let hover = s.hover.filter(|_| plotted);
+    // The plot's price scale widens to the wicks when levels or the channel
+    // are on (they can sit outside the close range); otherwise closes only.
+    let scale = if s.analysis.widens_scale() {
+        plot_scale(&closes, &s.candles)
+    } else {
+        bounds(&closes)
+    };
+    let overlay = (s.analysis.any() && plotted).then(|| build_overlay(&s.candles, s.analysis));
+    // Footer texts are computed before the overlay moves into the canvas memo.
+    let pattern_texts: Vec<(String, bool)> = overlay
+        .as_ref()
+        .map(|o| {
+            o.patterns
+                .iter()
+                .rev()
+                .take(3)
+                .filter_map(|p| {
+                    let candle = s.candles.get(p.index)?;
+                    Some((
+                        format!(
+                            "{} \u{b7} {}",
+                            p.kind.label(),
+                            time::format_timestamp(candle.time, intraday)
+                        ),
+                        p.kind.is_bullish(),
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     let legend = if plotted {
-        axis_legend(&s.candles)
+        axis_legend(&s.candles, scale)
     } else {
         AxisLegend {
             y: Vec::new(),
@@ -798,7 +1019,7 @@ fn chart_body(s: &ChartState, k: &Kit, dark: bool) -> El {
 
     // Crosshair chip: the hovered price replaces the Y label nearest the cursor.
     let hover_y = hover.and_then(|i| s.candles.get(i)).map(|c| {
-        let (_, max, span) = bounds(&closes);
+        let (_, max, span) = scale;
         (PLOT_PAD + ((max - c.close) / span) as f32 * (PLOT_H - 2.0 * PLOT_PAD)) / PLOT_H
     });
     let hover_block = hover_y.map(|t| {
@@ -879,6 +1100,11 @@ fn chart_body(s: &ChartState, k: &Kit, dark: bool) -> El {
             (d.current, d.anchor)
         }
     });
+    let overlay_colors = OverlayColors {
+        support: k.c.success.fg,
+        resistance: k.c.danger.fg,
+        channel: k.c.info.fg,
+    };
     let canvas_el = memo(
         format!("{plot_key}-{}", s.symbol),
         (
@@ -889,6 +1115,7 @@ fn chart_body(s: &ChartState, k: &Kit, dark: bool) -> El {
             s.drag,
             dark,
             s.chart_line,
+            s.analysis,
         ),
         move || {
             canvas(chart_shape(
@@ -898,6 +1125,9 @@ fn chart_body(s: &ChartState, k: &Kit, dark: bool) -> El {
                 shape_hover,
                 shape_smoothing,
                 shape_drag,
+                overlay.as_ref(),
+                overlay_colors,
+                scale,
             ))
             .w_full()
             .grow(1.0)
@@ -1022,7 +1252,57 @@ fn chart_body(s: &ChartState, k: &Kit, dark: bool) -> El {
         );
     }
 
-    body
+    // The most recent candlestick patterns, newest first, dated and coloured
+    // by direction (green bullish, red bearish).
+    if !pattern_texts.is_empty() {
+        let mut strip = row().key("pattern-strip").w_full().gap(12.0);
+        for (label, bullish) in &pattern_texts {
+            strip = strip.child(
+                text(label.clone())
+                    .font(k.ty.text_small)
+                    .color(if *bullish {
+                        k.c.success.fg
+                    } else {
+                        k.c.danger.fg
+                    }),
+            );
+        }
+        body = body.child(strip);
+    }
+
+    root(body, layer)
+}
+
+/// The analysis pull-down menu: one checkbox item per overlay, toggling it
+/// without closing the menu (checkbox items stay open, per the kit's menu
+/// pattern). New analyses join as one more item.
+fn analysis_menu(s: &ChartState, k: &Kit, layer: &mut Vec<El>) -> El {
+    let open = s.analysis_menu_open;
+    let trigger = Button::new("Analysis")
+        .variant(ButtonVariant::Ghost)
+        .expanded(open)
+        .on_press(|s: &mut ChartState| s.analysis_menu_open = !s.analysis_menu_open)
+        .build(k);
+    let check = |label: &str, on: bool, toggle: fn(&mut AnalysisToggles)| {
+        MenuItem::new(label)
+            .checked(on)
+            .on_select(move |s: &mut ChartState| toggle(&mut s.analysis))
+    };
+    Menu::new("chart-analysis")
+        .trigger(trigger)
+        .placement(Placement::BottomStart)
+        .open(open)
+        .on_close(|s: &mut ChartState| s.analysis_menu_open = false)
+        .item(check("Support / Resistance", s.analysis.levels, |a| {
+            a.levels = !a.levels
+        }))
+        .item(check("Trend channel", s.analysis.channel, |a| {
+            a.channel = !a.channel
+        }))
+        .item(check("Candlestick patterns", s.analysis.patterns, |a| {
+            a.patterns = !a.patterns
+        }))
+        .build(k, layer)
 }
 
 fn chart_status_text(s: &ChartState, k: &Kit) -> El {
@@ -1089,7 +1369,37 @@ mod tests {
     }
 
     fn candle(time: i64, close: f64) -> provider::Candle {
-        provider::Candle { time, close }
+        provider::Candle {
+            time,
+            open: close,
+            high: close,
+            low: close,
+            close,
+        }
+    }
+
+    /// OHLC test candle (the `candle` helper mirrors the close into the wicks).
+    fn oc(time: i64, open: f64, high: f64, low: f64, close: f64) -> provider::Candle {
+        provider::Candle {
+            time,
+            open,
+            high,
+            low,
+            close,
+        }
+    }
+
+    fn colors() -> OverlayColors {
+        OverlayColors {
+            support: Color::WHITE,
+            resistance: Color::WHITE,
+            channel: Color::WHITE,
+        }
+    }
+
+    /// `series_points` against the plain close bounds (as the line view uses).
+    fn points(closes: &[f64]) -> Vec<[f32; 2]> {
+        series_points(closes, bounds(closes), PLOT_W, PLOT_H, PLOT_PAD)
     }
 
     #[test]
@@ -1116,7 +1426,7 @@ mod tests {
 
     #[test]
     fn points_span_the_padded_plot() {
-        let pts = series_points(&closes(&[200.0, 100.0]), PLOT_W, PLOT_H, PLOT_PAD);
+        let pts = points(&closes(&[200.0, 100.0]));
         assert_eq!(pts.len(), 2);
         assert_eq!(
             pts[0],
@@ -1132,15 +1442,15 @@ mod tests {
 
     #[test]
     fn a_single_point_centers_horizontally() {
-        let pts = series_points(&closes(&[42.0]), PLOT_W, PLOT_H, PLOT_PAD);
+        let pts = points(&closes(&[42.0]));
         assert_eq!(pts.len(), 1);
         assert_eq!(pts[0][0], PLOT_W / 2.0);
     }
 
     #[test]
     fn empty_and_flat_series_do_not_panic() {
-        assert!(series_points(&[], PLOT_W, PLOT_H, PLOT_PAD).is_empty());
-        let flat = series_points(&closes(&[7.0, 7.0, 7.0]), PLOT_W, PLOT_H, PLOT_PAD);
+        assert!(points(&[]).is_empty());
+        let flat = points(&closes(&[7.0, 7.0, 7.0]));
         assert!(
             flat.iter()
                 .all(|p| p[1] >= PLOT_PAD && p[1] <= PLOT_H - PLOT_PAD)
@@ -1149,7 +1459,7 @@ mod tests {
 
     #[test]
     fn ordering_is_preserved_on_the_x_axis() {
-        let pts = series_points(&closes(&[5.0, 1.0, 3.0]), PLOT_W, PLOT_H, PLOT_PAD);
+        let pts = points(&closes(&[5.0, 1.0, 3.0]));
         assert!(pts[0][0] < pts[1][0] && pts[1][0] < pts[2][0]);
         assert!(pts[1][1] > pts[0][1], "lowest price sits lowest on screen");
     }
@@ -1157,7 +1467,7 @@ mod tests {
     #[test]
     fn smooth_path_passes_through_the_data_points() {
         use rune::shape::Op;
-        let pts = series_points(&closes(&[100.0, 90.0, 95.0]), PLOT_W, PLOT_H, PLOT_PAD);
+        let pts = points(&closes(&[100.0, 90.0, 95.0]));
         let path = smooth_path(&pts);
         let shape = Shape::new().stroke_path(&path, 2.0, LineCap::Round, Color::WHITE);
         let Some(Op::Stroke { points, .. }) = shape.ops.first() else {
@@ -1188,7 +1498,7 @@ mod tests {
     #[test]
     fn area_fill_fades_out_towards_the_bottom() {
         use rune::shape::Op;
-        let pts = series_points(&closes(&[100.0, 90.0]), PLOT_W, PLOT_H, PLOT_PAD);
+        let pts = points(&closes(&[100.0, 90.0]));
         let line = Color {
             r: 0.0,
             g: 1.0,
@@ -1223,7 +1533,17 @@ mod tests {
         let closes = closes(&[100.0, 92.0, 96.0, 90.0]);
         let line = Color::WHITE;
         let stroke_points = |smoothing: ChartLine| {
-            let shape = chart_shape(&closes, line, line, None, smoothing, None);
+            let shape = chart_shape(
+                &closes,
+                line,
+                line,
+                None,
+                smoothing,
+                None,
+                None,
+                colors(),
+                bounds(&closes),
+            );
             // The line stroke is the shape's last stroke (after the gridlines and
             // before the crosshair, which is absent here).
             match shape.ops.iter().next_back() {
@@ -1299,15 +1619,192 @@ mod tests {
         let closes = closes(&[100.0, 92.0, 96.0, 90.0]);
         let line = Color::WHITE;
         let rects = |drag: Option<(usize, usize)>| {
-            chart_shape(&closes, line, line, None, ChartLine::Smooth, drag)
-                .ops
-                .iter()
-                .filter(|op| matches!(op, Op::Rect { .. }))
-                .count()
+            chart_shape(
+                &closes,
+                line,
+                line,
+                None,
+                ChartLine::Smooth,
+                drag,
+                None,
+                colors(),
+                bounds(&closes),
+            )
+            .ops
+            .iter()
+            .filter(|op| matches!(op, Op::Rect { .. }))
+            .count()
         };
         assert_eq!(rects(None), 0, "no drag: no band");
         assert_eq!(rects(Some((0, 2))), 1, "drag: one band");
         assert_eq!(rects(Some((2, 0))), 1, "order does not matter");
+    }
+
+    #[test]
+    fn chart_shape_draws_the_analysis_overlay() {
+        use rune::shape::Op;
+        let candles = vec![
+            oc(0, 100.0, 100.2, 95.0, 100.2), // hammer
+            oc(1, 100.0, 100.2, 99.8, 100.0),
+            oc(2, 102.0, 102.5, 99.0, 100.0),
+            oc(3, 99.5, 103.0, 99.0, 102.5), // bullish engulfing
+        ];
+        let closes: Vec<f64> = candles.iter().map(|c| c.close).collect();
+        let overlay = build_overlay(
+            &candles,
+            AnalysisToggles {
+                levels: true,
+                channel: true,
+                patterns: true,
+            },
+        );
+        assert_eq!(overlay.patterns.len(), 2, "{:?}", overlay.patterns);
+        let line_ops = |overlay: Option<&AnalysisOverlay>| {
+            chart_shape(
+                &closes,
+                Color::WHITE,
+                Color::WHITE,
+                None,
+                ChartLine::Straight,
+                None,
+                overlay,
+                colors(),
+                plot_scale(&closes, &candles),
+            )
+            .ops
+            .iter()
+            .filter(|op| matches!(op, Op::Stroke { .. }))
+            .count()
+        };
+        // Plain shape: the five gridlines plus the close line. With the
+        // overlay: the channel's three rails plus one marker dot per pattern
+        // candle come on top (four candles give no two-touch levels).
+        assert_eq!(line_ops(None), GRID_LINES + 1);
+        assert_eq!(line_ops(Some(&overlay)), GRID_LINES + 1 + 3 + 2);
+    }
+
+    #[test]
+    fn the_analysis_menu_toggles_overlays() {
+        let mut rt = Runtime::new(
+            ChartState::new(None),
+            window_view,
+            (960.0, 600.0),
+            Env::new(true, 1.0),
+        );
+        rt.update(|s, _| {
+            s.symbol = "AAPL".into();
+            s.status = ChartStatus::Ready;
+            s.candles = vec![
+                oc(0, 100.0, 100.2, 95.0, 100.2), // hammer
+                oc(1, 100.0, 100.2, 99.8, 100.0),
+                oc(2, 102.0, 102.5, 99.0, 100.0),
+                oc(3, 99.5, 103.0, 99.0, 102.5), // bullish engulfing
+            ];
+        });
+        rt.frame(0.0);
+        let texts: Vec<String> = rt
+            .elements()
+            .iter()
+            .filter_map(|e| e.text.clone())
+            .collect();
+        assert!(
+            texts.iter().any(|t| t == "Analysis"),
+            "menu trigger rendered: {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|t| t.contains("Hammer")),
+            "all overlays off by default: {texts:?}"
+        );
+        assert!(!rt.state.analysis_menu_open, "the menu starts closed");
+
+        // Opening the menu shows one checkbox item per analysis; toggling one
+        // from the menu flips the state and the menu stays open.
+        rt.update(|s, _| s.analysis_menu_open = true);
+        rt.frame(0.0);
+        let elements = rt.elements();
+        let texts: Vec<String> = elements.iter().filter_map(|e| e.text.clone()).collect();
+        for label in [
+            "Support / Resistance",
+            "Trend channel",
+            "Candlestick patterns",
+        ] {
+            assert!(
+                texts.iter().any(|t| t == label),
+                "menu item {label}: {texts:?}"
+            );
+        }
+        let patterns_item = elements
+            .iter()
+            .find(|e| e.text.as_deref() == Some("Candlestick patterns"))
+            .expect("patterns menu item");
+        let press = |rt: &mut Runtime<ChartState>, x: f32, y: f32| {
+            rt.pointer_down(x, y);
+            rt.frame(0.0);
+            rt.pointer_up(x, y);
+            rt.frame(0.0);
+        };
+        let [x, y, w, h] = patterns_item.rect;
+        press(&mut rt, x + w / 2.0, y + h / 2.0);
+        assert!(rt.state.analysis.patterns, "the menu item toggled the flag");
+        assert!(
+            rt.state.analysis_menu_open,
+            "picking a checkbox item keeps the menu open"
+        );
+
+        // The toggled overlay shows in the footer right away.
+        let texts: Vec<String> = rt
+            .elements()
+            .iter()
+            .filter_map(|e| e.text.clone())
+            .collect();
+        assert!(
+            texts.iter().any(|t| t.contains("Bullish engulfing")),
+            "patterns listed after toggling: {texts:?}"
+        );
+    }
+
+    #[test]
+    fn toggles_gate_their_own_overlay_data() {
+        let candles = vec![
+            oc(0, 100.0, 100.2, 95.0, 100.2), // hammer
+            oc(1, 100.0, 100.2, 99.8, 100.0),
+            oc(2, 102.0, 102.5, 99.0, 100.0),
+            oc(3, 99.5, 103.0, 99.0, 102.5), // bullish engulfing
+        ];
+        // Only patterns: no channel, no levels.
+        let overlay = build_overlay(
+            &candles,
+            AnalysisToggles {
+                patterns: true,
+                ..AnalysisToggles::default()
+            },
+        );
+        assert_eq!(overlay.patterns.len(), 2);
+        assert_eq!(overlay.channel, None);
+        assert!(overlay.levels.is_empty());
+        // Only the channel: no pattern markers.
+        let overlay = build_overlay(
+            &candles,
+            AnalysisToggles {
+                channel: true,
+                ..AnalysisToggles::default()
+            },
+        );
+        assert!(overlay.channel.is_some());
+        assert!(overlay.patterns.is_empty());
+    }
+
+    #[test]
+    fn plot_scale_widens_to_the_wicks() {
+        let candles = vec![
+            oc(0, 100.0, 110.0, 90.0, 100.0),
+            oc(1, 100.0, 105.0, 95.0, 101.0),
+        ];
+        let closes: Vec<f64> = candles.iter().map(|c| c.close).collect();
+        assert_eq!(bounds(&closes), (100.0, 101.0, 1.0));
+        let (min, max, _) = plot_scale(&closes, &candles);
+        assert_eq!(min, 90.0, "the scale reaches the lowest wick");
+        assert_eq!(max, 110.0, "the scale reaches the highest wick");
     }
 
     #[test]
@@ -1437,12 +1934,12 @@ mod tests {
     #[test]
     fn axis_legend_maps_fractions_and_timestamps() {
         let candles: Vec<provider::Candle> = (0..5)
-            .map(|i| provider::Candle {
-                time: 86_400 * i as i64,
-                close: 100.0 + i as f64,
-            })
+            .map(|i| candle(86_400 * i as i64, 100.0 + i as f64))
             .collect();
-        let legend = axis_legend(&candles);
+        let legend = axis_legend(
+            &candles,
+            bounds(&candles.iter().map(|c| c.close).collect::<Vec<_>>()),
+        );
         assert_eq!(legend.y.len(), 5);
         // Y levels sit at uniform fractions (i + 0.5) / 5 of the full height.
         for (i, (top, _)) in legend.y.iter().enumerate() {
@@ -1476,10 +1973,7 @@ mod tests {
             s.range_index = 2; // 1M: daily series, so the X legend shows dates
             s.status = ChartStatus::Ready;
             s.candles = (0..5)
-                .map(|i| provider::Candle {
-                    time: 86_400 * i as i64,
-                    close: 100.0 + i as f64,
-                })
+                .map(|i| candle(86_400 * i as i64, 100.0 + i as f64))
                 .collect();
         });
         rt.frame(0.0); // no layout round-trip: the labels are in equal slices
@@ -1511,10 +2005,7 @@ mod tests {
             state.y_axis = sides;
             state.status = ChartStatus::Ready;
             state.candles = (0..5)
-                .map(|i| provider::Candle {
-                    time: 86_400 * i as i64,
-                    close: 100.0 + i as f64,
-                })
+                .map(|i| candle(86_400 * i as i64, 100.0 + i as f64))
                 .collect();
             let mut rt = Runtime::new(state, window_view, (960.0, 600.0), Env::new(true, 1.0));
             rt.frame(0.0);

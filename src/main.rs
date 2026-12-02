@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+mod analysis;
 mod chart;
 mod config;
 mod descriptor;
@@ -1181,6 +1182,23 @@ fn main() {
 mod tests {
     use super::*;
     use rune::{Env, Key, Mods, Runtime};
+
+    #[test]
+    fn every_watchlist_row_leads_with_chart_and_news_icons() {
+        let mut rt = Runtime::new(State::new(None), view, (1080.0, 640.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let icons: Vec<_> = rt
+            .elements()
+            .into_iter()
+            .filter(|e| e.role == "icon")
+            .collect();
+        for key in ["chart-AAPL", "news-AAPL"] {
+            assert!(
+                icons.iter().any(|e| e.key.as_deref() == Some(key)),
+                "watchlist row {key} icon: {icons:?}"
+            );
+        }
+    }
 
     fn row(symbol: &str, cell: RowCell) -> Row {
         Row {

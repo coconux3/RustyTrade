@@ -2,9 +2,11 @@
 
 use std::borrow::Cow;
 
-use rune::{Align, Curve, Easing, El, Transition};
+use rune::{Align, Curve, Easing, El, Transition, icon, row};
 use rune_kit::{Cell, Kit, Table, TableColumn};
 
+use crate::chart;
+use crate::news;
 use crate::{Row, RowCell, State};
 
 /// Builds the watchlist table for the current state.
@@ -18,6 +20,7 @@ pub fn table(s: &State, k: &Kit) -> El {
         |s: &State, i| Cow::Borrowed(s.rows[i].symbol.as_str()),
     )
     .name("Watchlist")
+    .column(TableColumn::new("actions", "").width(56.0).min(48.0))
     .column(
         TableColumn::new("symbol", "Symbol")
             .width(100.0)
@@ -69,7 +72,17 @@ pub fn table(s: &State, k: &Kit) -> El {
             .min(80.0)
             .sortable(),
     )
-    .cell(move |s: &State, i, col| cell(&s.rows[i], col, &cell_k))
+    .cell(move |s: &State, i, col| {
+        if col == "actions" {
+            let symbol = s.rows[i].symbol.clone();
+            let row_symbol = symbol.clone();
+            actions_cell::<State>(&symbol, &cell_k, move |s: &mut State| {
+                crate::open_chart(s, row_symbol.clone())
+            })
+        } else {
+            cell(&s.rows[i], col, &cell_k)
+        }
+    })
     .row(|s: &State, i, el| {
         // Secondary press on a row opens its context menu; a click opens the chart.
         // Rows are keyed by symbol inside the table; the opacity transition gives
@@ -118,6 +131,36 @@ pub(crate) fn cell(row: &Row, col: &str, k: &Kit) -> Cell {
         "currency" => Cell::text(&quote.currency).muted(),
         _ => Cell::text(""),
     }
+}
+
+/// The row-leading action glyphs: chart, then news. Pressing either opens the
+/// symbol's window; the rest of the row keeps its own click behaviour. Shared by the
+/// watchlist and quote-sheet tables; `S` is the window's state type and `open_chart`
+/// the window's own chart opener (the watchlist tracks its chart windows, the quote
+/// sheet opens them standalone).
+pub(crate) fn actions_cell<S: 'static>(
+    symbol: &str,
+    k: &Kit,
+    open_chart: impl Fn(&mut S) + Clone + 'static,
+) -> Cell {
+    let news_symbol = symbol.to_string();
+    Cell::el(
+        row()
+            .gap(8.0)
+            .center_y()
+            .child(
+                icon(&chart::CHART_ICON, 16.0)
+                    .key(format!("chart-{symbol}"))
+                    .color(k.c.icon_muted)
+                    .on_press(open_chart),
+            )
+            .child(
+                icon(&news::NEWS_ICON, 16.0)
+                    .key(format!("news-{symbol}"))
+                    .color(k.c.icon_muted)
+                    .on_press(move |_: &mut S| news::open_window(news_symbol.clone(), None)),
+            ),
+    )
 }
 
 fn signed(value: Option<f64>, format: impl Fn(f64) -> String, k: &Kit) -> Cell {
